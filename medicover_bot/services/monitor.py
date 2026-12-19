@@ -144,12 +144,14 @@ class MonitorService:
         bot: Bot | None = None,
         git_sync: EncryptedGitStateSync | None = None,
         client_factory: ClientFactory | None = None,
+        interactive_mfa_enabled: bool = True,
     ) -> None:
         self.db = db
         self.settings = settings
         self.bot = bot
         self.git_sync = git_sync
         self._client_factory = client_factory or (lambda u, a: MedicoverClient(u, a))
+        self.interactive_mfa_enabled = interactive_mfa_enabled
         self._clients: dict[int, MedicoverClient] = {}
         self._pending_mfa: dict[int, PendingMfaPrompt] = {}
         self._mfa_lock = asyncio.Lock()
@@ -221,6 +223,10 @@ class MonitorService:
         self._state_dirty = True
 
     async def _mfa_code_provider(self, user: MedicoverUser, channel: str) -> str | None:
+        if not self.interactive_mfa_enabled:
+            raise MfaDeferredError(
+                f"MFA required for {user.display_name} via {channel}; deferred in one-shot mode."
+            )
         chat_id = await self._resolve_notify_chat_id()
         if chat_id is None or self.bot is None:
             raise MfaDeferredError(
@@ -395,7 +401,9 @@ class MonitorService:
                 return ChatCheckResult(user=user, ok=False, deferred=True, error="Waiting for interactive 2FA")
 
         notify_chat = await self._resolve_notify_chat_id()
-        allow_interactive = manual or (notify_chat is not None and user.auth_status == "pending")
+        allow_interactive = self.interactive_mfa_enabled and (
+            manual or (notify_chat is not None and user.auth_status == "pending")
+        )
 
         self.stats.total_chat_checks += 1
         client = self.get_client(user)
@@ -529,7 +537,9 @@ class MonitorService:
                 return WatchCheckResult(watch=watch, user=user, ok=False, deferred=True, error="Waiting for interactive 2FA")
 
         notify_chat = await self._resolve_notify_chat_id()
-        allow_interactive = manual or (notify_chat is not None and user.auth_status == "pending")
+        allow_interactive = self.interactive_mfa_enabled and (
+            manual or (notify_chat is not None and user.auth_status == "pending")
+        )
 
         self.stats.total_watch_checks += 1
         client = self.get_client(user)

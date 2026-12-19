@@ -111,7 +111,13 @@ async def run_once(*, sync_git_db: bool = False) -> None:
     if settings.telegram_bot_token and settings.telegram_bot_token != "your_telegram_bot_token_here":
         bot = Bot(token=settings.telegram_bot_token)
 
-    monitor = MonitorService(db=db, settings=settings, bot=bot, git_sync=git_sync)
+    monitor = MonitorService(
+        db=db,
+        settings=settings,
+        bot=bot,
+        git_sync=git_sync,
+        interactive_mfa_enabled=False,
+    )
     try:
         seeded = await seed_default_users(db, settings)
         if seeded:
@@ -159,7 +165,13 @@ async def run_daemon(
     await db.init()
 
     bot = Bot(token=settings.telegram_bot_token)
-    monitor = MonitorService(db=db, settings=settings, bot=bot, git_sync=git_sync)
+    monitor = MonitorService(
+        db=db,
+        settings=settings,
+        bot=bot,
+        git_sync=git_sync,
+        interactive_mfa_enabled=True,
+    )
     monitor.stats.window_minutes = duration_minutes
 
     seeded = await seed_default_users(db, settings)
