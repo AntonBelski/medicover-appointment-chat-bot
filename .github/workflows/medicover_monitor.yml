@@ -1,0 +1,69 @@
+name: Medicover Appointment & Chat Monitor
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_once:
+        description: "Run a single check pass and exit"
+        required: false
+        default: "false"
+        type: choice
+        options:
+          - "false"
+          - "true"
+      daemon_minutes:
+        description: "Daemon window duration in minutes (default 177 for 3h window)"
+        required: false
+        default: "177"
+        type: string
+
+concurrency:
+  group: medicover-monitor-daemon
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  monitor:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 179
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+      - name: Install dependencies
+        run: |
+          pip install --upgrade pip
+          pip install -r requirements.txt
+      - name: Restore encrypted state from orphan db-state branch (if exists)
+        env:
+          STATE_ENCRYPTION_KEY: ${{ secrets.STATE_ENCRYPTION_KEY }}
+        run: |
+          mkdir -p data
+          git fetch origin db-state:db-state 2>/dev/null || true
+          git checkout db-state -- data/state.enc 2>/dev/null || true
+      - name: Run Medicover Monitor & Telegram Bot
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          ALLOWED_TELEGRAM_CHAT_IDS: ${{ secrets.ALLOWED_TELEGRAM_CHAT_IDS }}
+          STATE_ENCRYPTION_KEY: ${{ secrets.STATE_ENCRYPTION_KEY }}
+          DEFAULT_USERS_JSON: ${{ secrets.DEFAULT_USERS_JSON }}
+        run: |
+          if [ "${{ inputs.run_once }}" = "true" ]; then
+            python -m medicover_bot.main --once --sync-git-db
+          else
+            DAEMON_MIN="${{ inputs.daemon_minutes }}"
+            DAEMON_MIN="${DAEMON_MIN:-177}"
+            if ! [[ "$DAEMON_MIN" =~ ^[0-9]+$ ]]; then DAEMON_MIN=177; fi
+            python -m medicover_bot.main --daemon-minutes "$DAEMON_MIN" --sync-git-db
+          fi
+      - name: Final encrypted state sync fallback
+        if: always()
+        env:
+          STATE_ENCRYPTION_KEY: ${{ secrets.STATE_ENCRYPTION_KEY }}
+        run: |
+          python -m medicover_bot.git_sync || true
