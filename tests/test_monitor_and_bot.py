@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime, timezone
 from pathlib import Path
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 import pytest
 from aiogram.types import CallbackQuery, Chat, Message, Update, User
@@ -13,7 +14,7 @@ from medicover_bot.crypto import StateCipher
 from medicover_bot.db import Database
 from medicover_bot.main import seed_default_users
 from medicover_bot.models import ChatChannel, MedicoverUser
-from medicover_bot.services.monitor import MonitorService
+from medicover_bot.services.monitor import MonitorService, is_medicover_working_hours
 from medicover_bot.telegram_bot import build_dispatcher
 
 
@@ -82,6 +83,8 @@ async def test_monitor_transitions_and_mfa_broker(tmp_path: Path) -> None:
             label="TestUser1",
             chat_internist_enabled=True,
             notify_on_close=True,
+            always_notify_every_check=False,
+            working_hours_only=False,
         )
 
         bot = DummyBot()
@@ -310,5 +313,101 @@ async def test_seed_default_users_is_idempotent(tmp_path: Path) -> None:
         u_after = await db.get_user(u.id)
         assert u_after is not None
         assert u_after.chat_internist_enabled is False
+    finally:
+        await db.close()
+
+
+def test_is_medicover_working_hours_warsaw() -> None:
+    # CET in December is UTC+1
+    # Monday 2026-12-21
+    assert is_medicover_working_hours(datetime(2026, 12, 21, 5, 59, tzinfo=timezone.utc))[0] is False  # 06:59 CET
+    assert is_medicover_working_hours(datetime(2026, 12, 21, 6, 0, tzinfo=timezone.utc))[0] is True    # 07:00 CET
+    # Friday 2026-12-25
+    assert is_medicover_working_hours(datetime(2026, 12, 25, 22, 59, tzinfo=timezone.utc))[0] is True  # 23:59 CET
+    # Saturday 2026-12-26
+    assert is_medicover_working_hours(datetime(2026, 12, 26, 6, 59, tzinfo=timezone.utc))[0] is False  # 07:59 CET
+    assert is_medicover_working_hours(datetime(2026, 12, 26, 7, 0, tzinfo=timezone.utc))[0] is True    # 08:00 CET
+    # Sunday 2026-12-27
+    assert is_medicover_working_hours(datetime(2026, 12, 26, 23, 5, tzinfo=timezone.utc))[0] is False  # 00:05 CET
+
+
+@pytest.mark.asyncio
+async def test_always_notify_every_check_and_working_hours(tmp_path: Path) -> None:
+    settings = _make_settings(tmp_path, allowed={777})
+    cipher = StateCipher(settings.state_encryption_key)
+    db = Database(settings.database_path, cipher)
+    await db.init()
+
+    try:
+        await db.set_owner_chat_id(777)
+        user = await db.upsert_user(
+            username="1000001",
+            password="pw",
+            label="TestUser1",
+            chat_internist_enabled=True,
+            chat_poll_interval_seconds=300,
+            always_notify_every_check=True,
+            working_hours_only=True,
+        )
+        bot = DummyBot()
+        state = {"mode": "closed"}
+
+        async def fake_chats(**_kw):
+            if state["mode"] == "error":
+                raise RuntimeError("Gateway timeout 504")
+            return [
+                ChatChannel(
+                    integration_id="int-1",
+                    title="Chat with an internist",
+                    is_available=(state["mode"] == "open"),
+                    ewt_in_minutes=7 if state["mode"] == "open" else None,
+                    availability_text="Mon-Fri 07:00-24:00",
+                )
+            ]
+
+        fake_client = AsyncMock()
+        fake_client.get_telemedicine_chats = AsyncMock(side_effect=fake_chats)
+        monitor = MonitorService(
+            db=db,
+            settings=settings,
+            bot=bot,  # type: ignore[arg-type]
+            client_factory=lambda _u, _a: fake_client,
+        )
+
+        # Outside working hours (Mon 06:30 CET = 05:30 UTC) -> skipped, no message
+        with patch("medicover_bot.services.monitor._utc_now", return_value=datetime(2026, 12, 21, 5, 30, tzinfo=timezone.utc)):
+            res_off = await monitor.check_user_internist_chat(user.id)
+            assert res_off.deferred is True
+            assert len(bot.sent_messages) == 0
+
+        # Inside working hours (Mon 09:00 CET = 08:00 UTC) -> closed sends notification every check
+        with patch("medicover_bot.services.monitor._utc_now", return_value=datetime(2026, 12, 21, 8, 0, tzinfo=timezone.utc)):
+            await monitor.check_user_internist_chat(user.id)
+            assert len(bot.sent_messages) == 1
+            assert "NOT AVAILABLE" in bot.sent_messages[-1]["text"]
+
+            await monitor.check_user_internist_chat(user.id)
+            assert len(bot.sent_messages) == 2
+            assert "NOT AVAILABLE" in bot.sent_messages[-1]["text"]
+
+            # Open sends open alert every check too
+            state["mode"] = "open"
+            await monitor.check_user_internist_chat(user.id)
+            assert len(bot.sent_messages) == 3
+            assert "IS OPEN" in bot.sent_messages[-1]["text"]
+
+            await monitor.check_user_internist_chat(user.id)
+            assert len(bot.sent_messages) == 4
+            assert "IS OPEN" in bot.sent_messages[-1]["text"]
+
+            # Error sends error notification and updates last_chat_checked_at
+            state["mode"] = "error"
+            res_err = await monitor.check_user_internist_chat(user.id)
+            assert res_err.ok is False
+            assert len(bot.sent_messages) == 5
+            assert "Medicover Check Error" in bot.sent_messages[-1]["text"]
+            refreshed = await db.get_user(user.id)
+            assert refreshed is not None
+            assert refreshed.last_chat_checked_at == "2026-12-21T08:00:00+00:00"
     finally:
         await db.close()

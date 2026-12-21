@@ -142,3 +142,98 @@ def test_parse_default_users_json() -> None:
     assert parsed[0]["password"] == "pw1"
     assert parsed[0]["label"] == "TestUser1"
     assert parsed[0]["chat_internist_enabled"] is True
+    assert parsed[0]["chat_poll_interval_seconds"] == 300
+    assert parsed[0]["always_notify_every_check"] is True
+    assert parsed[0]["working_hours_only"] is True
+
+
+@pytest.mark.asyncio
+async def test_db_v1_to_v2_migration(tmp_path: Path) -> None:
+    db_file = tmp_path / "legacy.db"
+    cipher = StateCipher(Fernet.generate_key().decode())
+    pw_enc = cipher.encrypt_str("LegacyPw!")
+
+    # Create legacy v1 schema without always_notify_every_check / working_hours_only
+    conn = sqlite3.connect(str(db_file))
+    conn.executescript(
+        """
+        CREATE TABLE app_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        CREATE TABLE users (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            username TEXT UNIQUE NOT NULL,
+            password_enc TEXT NOT NULL,
+            label TEXT NOT NULL,
+            device_id TEXT NOT NULL,
+            user_agent TEXT NOT NULL,
+            refresh_token_enc TEXT,
+            access_token_enc TEXT,
+            token_expires_at REAL,
+            auth_status TEXT NOT NULL DEFAULT 'pending',
+            last_auth_error TEXT,
+            mfa_cooldown_until REAL,
+            chat_internist_enabled INTEGER NOT NULL DEFAULT 1,
+            chat_channel_keyword TEXT NOT NULL DEFAULT 'internist',
+            chat_poll_interval_seconds INTEGER NOT NULL DEFAULT 60,
+            chat_notify_cooldown_minutes INTEGER NOT NULL DEFAULT 10,
+            notify_on_close INTEGER NOT NULL DEFAULT 0,
+            repeat_while_open INTEGER NOT NULL DEFAULT 0,
+            last_chat_checked_at TEXT,
+            last_chat_available INTEGER,
+            last_chat_ewt_minutes INTEGER,
+            last_chat_title TEXT,
+            last_chat_notified_at TEXT,
+            last_channels_json TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        """
+    )
+    conn.execute(
+        """
+        INSERT INTO users (
+            username, password_enc, label, device_id, user_agent,
+            auth_status, last_auth_error, chat_poll_interval_seconds, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            "1000001",
+            pw_enc,
+            "LegacyUser",
+            "dev-legacy",
+            "UA",
+            "mfa_required",
+            "old error",
+            60,
+            "2026-12-19T00:00:00+00:00",
+            "2026-12-19T00:00:00+00:00",
+        ),
+    )
+    conn.commit()
+    conn.close()
+
+    db = Database(db_file, cipher)
+    await db.init()
+    try:
+        u = await db.get_user_by_username("1000001")
+        assert u is not None
+        assert u.auth_status == "pending"
+        assert u.last_auth_error is None
+        assert u.chat_poll_interval_seconds == 300
+        assert u.always_notify_every_check is True
+        assert u.working_hours_only is True
+        assert await db.get_meta("migration_v2_applied") == "1"
+
+        # Subsequent manual toggles must survive re-init
+        await db.update_user_chat_settings(u.id, chat_poll_interval_seconds=60, always_notify_every_check=False)
+    finally:
+        await db.close()
+
+    db2 = Database(db_file, cipher)
+    await db2.init()
+    try:
+        u2 = await db2.get_user_by_username("1000001")
+        assert u2 is not None
+        assert u2.chat_poll_interval_seconds == 60
+        assert u2.always_notify_every_check is False
+    finally:
+        await db2.close()

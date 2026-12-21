@@ -74,11 +74,27 @@ def user_panel_keyboard(user: MedicoverUser) -> InlineKeyboardMarkup:
 
 def user_settings_keyboard(user: MedicoverUser) -> InlineKeyboardMarkup:
     builder = InlineKeyboardBuilder()
+    always_icon = "✅" if user.always_notify_every_check else "❌"
+    wh_icon = "✅" if user.working_hours_only else "❌"
     rep_icon = "✅" if user.repeat_while_open else "❌"
     cls_icon = "✅" if user.notify_on_close else "❌"
+    interval_sec = user.chat_poll_interval_seconds
+    interval_label = (
+        f"{interval_sec}s ({interval_sec // 60}m)"
+        if interval_sec % 60 == 0
+        else f"{interval_sec}s"
+    )
     builder.button(
-        text=f"⏱ Poll Interval: {user.chat_poll_interval_seconds}s",
+        text=f"⏱ Poll Interval: {interval_label}",
         callback_data=f"uset_poll:{user.id}",
+    )
+    builder.button(
+        text=f"{always_icon} Notify on every check",
+        callback_data=f"uset_always:{user.id}",
+    )
+    builder.button(
+        text=f"{wh_icon} Working hours only (PL)",
+        callback_data=f"uset_wh:{user.id}",
     )
     builder.button(
         text=f"🔕 Reminder Cooldown: {user.chat_notify_cooldown_minutes}m",

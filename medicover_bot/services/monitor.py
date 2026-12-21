@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from html import escape
 from typing import Awaitable, Callable
+from zoneinfo import ZoneInfo
 
 from aiogram import Bot
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
@@ -41,10 +42,23 @@ logger = logging.getLogger(__name__)
 
 MEDICOVER_CHAT_URL = "https://online24.medicover.pl/telemedicine"
 MEDICOVER_APPOINTMENTS_URL = "https://online24.medicover.pl/appointments/search/results"
+WARSAW_TZ = ZoneInfo("Europe/Warsaw")
 
 
 def _utc_now() -> datetime:
     return datetime.now(timezone.utc)
+
+
+def is_medicover_working_hours(now_utc: datetime | None = None) -> tuple[bool, datetime]:
+    """
+    Return (in_working_hours, local_warsaw_dt) for Medicover Chat with a Doctor:
+    Mon-Fri: 07:00-24:00 Europe/Warsaw
+    Sat-Sun: 08:00-24:00 Europe/Warsaw
+    """
+    utc = now_utc or _utc_now()
+    local = utc.astimezone(WARSAW_TZ)
+    start_hour = 7 if local.weekday() < 5 else 8
+    return (local.hour >= start_hour, local)
 
 
 def _parse_iso(ts: str | None) -> datetime | None:
@@ -63,7 +77,7 @@ def _is_due(last_checked_iso: str | None, interval_seconds: int, now: datetime) 
     last_dt = _parse_iso(last_checked_iso)
     if last_dt is None:
         return True
-    return (now - last_dt).total_seconds() >= max(15, interval_seconds)
+    return (now - last_dt).total_seconds() >= max(15, interval_seconds - 5)
 
 
 def _cooldown_elapsed(last_notified_iso: str | None, cooldown_minutes: int, now: datetime) -> bool:
@@ -299,7 +313,7 @@ class MonitorService:
 
         client = self.get_client(user)
         try:
-            await client.ensure_authenticated(allow_interactive_login=True)
+            await client.ensure_authenticated(allow_login=True, allow_interactive_mfa=True)
         except Exception as exc:
             if not user.last_auth_error:
                 user.last_auth_error = str(exc)
@@ -311,21 +325,48 @@ class MonitorService:
         updated = await self.db.get_user(user_id)
         return updated or user
 
+    async def verify_trusted_auth_all(self) -> None:
+        """
+        Attempt silent refresh or trusted-device login (without prompting for interactive 2FA)
+        for all enabled users, persisting any fresh tokens into encrypted state.
+        """
+        users = await self.db.list_users()
+        for user in users:
+            if not user.chat_internist_enabled:
+                continue
+            if user.auth_status in ("invalid_credentials", "mfa_gate"):
+                continue
+            if user.mfa_cooldown_until and user.mfa_cooldown_until > time.time():
+                continue
+            client = self.get_client(user)
+            try:
+                await client.ensure_authenticated(allow_login=True, allow_interactive_mfa=False)
+                logger.info("Trusted-device auth check OK for %s", user.display_name)
+            except MfaDeferredError as exc:
+                logger.info("Trusted-device auth deferred for %s: %s", user.display_name, exc)
+            except Exception as exc:
+                logger.warning("Trusted-device auth failed for %s: %s", user.display_name, exc)
+        if self._state_dirty:
+            await self.sync_state_now()
+
     async def _send_chat_open_alert(
         self,
         user: MedicoverUser,
         matched: list[ChatChannel],
         *,
         is_reminder: bool = False,
+        warsaw_time_str: str | None = None,
     ) -> None:
         chat_id = await self._resolve_notify_chat_id()
         if chat_id is None or self.bot is None:
             return
 
+        ts = warsaw_time_str or _utc_now().astimezone(WARSAW_TZ).strftime("%H:%M")
         available = [ch for ch in matched if ch.is_available] or matched
         lines = [
-            "🔔 <b>Medicover Chat Reminder!</b>" if is_reminder else "🟢 <b>Chat with a Doctor OPEN!</b>",
+            "🔔 <b>Medicover Chat Reminder!</b>" if is_reminder else "🟢 <b>Chat with a Doctor (Internist) IS OPEN!</b>",
             f"Account: <b>{escape(user.display_name)}</b>",
+            f"🕒 Checked at <b>{ts} Warsaw</b>",
             "",
         ]
         for ch in available[:5]:
@@ -370,6 +411,90 @@ class MonitorService:
         )
         self.stats.chat_open_alerts += 1
 
+    async def _send_chat_closed_status(
+        self,
+        user: MedicoverUser,
+        matched: list[ChatChannel],
+        *,
+        warsaw_time_str: str,
+    ) -> None:
+        chat_id = await self._resolve_notify_chat_id()
+        if chat_id is None or self.bot is None:
+            return
+        next_min = max(1, round(user.chat_poll_interval_seconds / 60))
+        lines = [
+            "⚪ <b>Internist Chat: NOT AVAILABLE</b>",
+            f"Account: <b>{escape(user.display_name)}</b>",
+            f"🕒 <b>{warsaw_time_str} Warsaw</b> (next check in ~{next_min} min)",
+        ]
+        if matched:
+            ch = matched[0]
+            lines.append(f"Channel: {escape(ch.title)}")
+            if ch.availability_text:
+                lines.append(f"<i>{escape(ch.availability_text)}</i>")
+        else:
+            lines.append(f"No channel matched keyword <code>{escape(user.chat_channel_keyword)}</code>.")
+        lines.append("")
+        lines.append(f"👉 <a href=\"{MEDICOVER_CHAT_URL}\">Open Chat with a Doctor</a>")
+        markup = InlineKeyboardMarkup(
+            inline_keyboard=[
+                [
+                    InlineKeyboardButton(
+                        text="🔄 Check Again Now",
+                        callback_data=f"user_check:{user.id}",
+                    ),
+                    InlineKeyboardButton(
+                        text="⏹ Stop Seeking",
+                        callback_data=f"chat_toggle:{user.id}:0",
+                    ),
+                ]
+            ]
+        )
+        await self.bot.send_message(
+            chat_id=chat_id,
+            text="\n".join(lines),
+            parse_mode="HTML",
+            reply_markup=markup,
+            disable_web_page_preview=True,
+        )
+
+    async def _send_check_error_alert(
+        self,
+        user: MedicoverUser,
+        error_text: str,
+        *,
+        warsaw_time_str: str,
+    ) -> None:
+        chat_id = await self._resolve_notify_chat_id()
+        if chat_id is None or self.bot is None:
+            return
+        markup = InlineKeyboardMarkup(
+            inline_keyboard=[
+                [
+                    InlineKeyboardButton(
+                        text="🔐 Re-authenticate / 2FA",
+                        callback_data=f"user_reauth:{user.id}",
+                    ),
+                    InlineKeyboardButton(
+                        text="🔄 Retry Now",
+                        callback_data=f"user_check:{user.id}",
+                    ),
+                ]
+            ]
+        )
+        await self.bot.send_message(
+            chat_id=chat_id,
+            text=(
+                f"⚠️ <b>Medicover Check Error</b>\n"
+                f"Account: <b>{escape(user.display_name)}</b>\n"
+                f"🕒 <b>{warsaw_time_str} Warsaw</b>\n\n"
+                f"<i>{escape(error_text[:500])}</i>"
+            ),
+            parse_mode="HTML",
+            reply_markup=markup,
+            disable_web_page_preview=True,
+        )
+
     async def _send_chat_closed_notice(self, user: MedicoverUser, matched: list[ChatChannel]) -> None:
         chat_id = await self._resolve_notify_chat_id()
         if chat_id is None or self.bot is None:
@@ -390,9 +515,21 @@ class MonitorService:
         if user is None:
             raise ValueError(f"User {user_id} not found")
 
+        now = _utc_now()
+        now_iso = now.isoformat()
+        in_hours, local_dt = is_medicover_working_hours(now)
+        warsaw_time_str = local_dt.strftime("%H:%M")
+
         if not manual:
             if not user.chat_internist_enabled:
                 return ChatCheckResult(user=user, ok=True, deferred=True)
+            if user.working_hours_only and not in_hours:
+                return ChatCheckResult(
+                    user=user,
+                    ok=True,
+                    deferred=True,
+                    error="Outside Medicover working hours",
+                )
             if user.auth_status in ("invalid_credentials", "mfa_gate"):
                 return ChatCheckResult(user=user, ok=False, deferred=True, error=user.last_auth_error)
             if user.mfa_cooldown_until and user.mfa_cooldown_until > time.time():
@@ -401,33 +538,42 @@ class MonitorService:
                 return ChatCheckResult(user=user, ok=False, deferred=True, error="Waiting for interactive 2FA")
 
         notify_chat = await self._resolve_notify_chat_id()
-        allow_interactive = self.interactive_mfa_enabled and (
-            manual or (notify_chat is not None and user.auth_status == "pending")
+        allow_interactive_mfa = self.interactive_mfa_enabled and (
+            manual or (notify_chat is not None and user.auth_status in ("pending", "authenticated"))
         )
 
         self.stats.total_chat_checks += 1
         client = self.get_client(user)
-        now = _utc_now()
-        now_iso = now.isoformat()
 
         try:
             channels = await client.get_telemedicine_chats(
-                allow_interactive_login=allow_interactive,
+                allow_login=True,
+                allow_interactive_mfa=allow_interactive_mfa,
             )
         except MfaDeferredError as exc:
             self.stats.chat_checks_ok += 1
             return ChatCheckResult(user=user, ok=True, deferred=True, error=str(exc))
         except (InvalidCredentialsError, MfaGateError, MfaLimitExceededError, MfaVerificationError, MedicoverAuthError) as exc:
             self.stats.chat_checks_failed += 1
-            if user.auth_status in ("authenticated", "pending"):
+            if isinstance(exc, MfaVerificationError):
                 user.auth_status = "mfa_required"
+            elif user.auth_status not in ("invalid_credentials", "mfa_gate", "mfa_cooldown"):
+                user.auth_status = "error"
             user.last_auth_error = str(exc)
             await self._persist_user_tokens(user)
+            await self.db.update_user_chat_checked_at(user.id, now_iso)
+            self._state_dirty = True
             await self.db.add_check_history(user.id, "chat", False, str(exc))
+            if not manual and user.chat_internist_enabled:
+                await self._send_check_error_alert(user, str(exc), warsaw_time_str=warsaw_time_str)
             return ChatCheckResult(user=user, ok=False, error=str(exc))
         except (RateLimitError, MedicoverAPIError, Exception) as exc:
             self.stats.chat_checks_failed += 1
+            await self.db.update_user_chat_checked_at(user.id, now_iso)
+            self._state_dirty = True
             await self.db.add_check_history(user.id, "chat", False, str(exc))
+            if not manual and user.chat_internist_enabled:
+                await self._send_check_error_alert(user, str(exc), warsaw_time_str=warsaw_time_str)
             return ChatCheckResult(user=user, ok=False, error=str(exc))
 
         matched = match_chat_channels(channels, keyword=user.chat_channel_keyword)
@@ -442,18 +588,36 @@ class MonitorService:
 
         if not manual and user.chat_internist_enabled:
             if is_open:
-                if prev_open is not True:
-                    await self._send_chat_open_alert(user, matched, is_reminder=False)
+                if user.always_notify_every_check or prev_open is not True:
+                    await self._send_chat_open_alert(
+                        user,
+                        matched,
+                        is_reminder=False,
+                        warsaw_time_str=warsaw_time_str,
+                    )
                     notified_at_to_save = now_iso
                 elif user.repeat_while_open and _cooldown_elapsed(
                     user.last_chat_notified_at,
                     user.chat_notify_cooldown_minutes,
                     now,
                 ):
-                    await self._send_chat_open_alert(user, matched, is_reminder=True)
+                    await self._send_chat_open_alert(
+                        user,
+                        matched,
+                        is_reminder=True,
+                        warsaw_time_str=warsaw_time_str,
+                    )
                     notified_at_to_save = now_iso
-            elif prev_open is True and user.notify_on_close:
-                await self._send_chat_closed_notice(user, matched)
+            else:
+                if user.always_notify_every_check:
+                    await self._send_chat_closed_status(
+                        user,
+                        matched,
+                        warsaw_time_str=warsaw_time_str,
+                    )
+                    notified_at_to_save = now_iso
+                elif prev_open is True and user.notify_on_close:
+                    await self._send_chat_closed_notice(user, matched)
 
         updated_user = await self.db.update_user_chat_state(
             user.id,
@@ -537,8 +701,8 @@ class MonitorService:
                 return WatchCheckResult(watch=watch, user=user, ok=False, deferred=True, error="Waiting for interactive 2FA")
 
         notify_chat = await self._resolve_notify_chat_id()
-        allow_interactive = self.interactive_mfa_enabled and (
-            manual or (notify_chat is not None and user.auth_status == "pending")
+        allow_interactive_mfa = self.interactive_mfa_enabled and (
+            manual or (notify_chat is not None and user.auth_status in ("pending", "authenticated"))
         )
 
         self.stats.total_watch_checks += 1
@@ -548,7 +712,8 @@ class MonitorService:
         try:
             slots = await client.search_appointments(
                 watch,
-                allow_interactive_login=allow_interactive,
+                allow_login=True,
+                allow_interactive_mfa=allow_interactive_mfa,
             )
         except MfaDeferredError as exc:
             self.stats.watch_checks_ok += 1

@@ -58,10 +58,12 @@ class Database:
                 mfa_cooldown_until REAL,
                 chat_internist_enabled INTEGER NOT NULL DEFAULT 1,
                 chat_channel_keyword TEXT NOT NULL DEFAULT 'internist',
-                chat_poll_interval_seconds INTEGER NOT NULL DEFAULT 60,
+                chat_poll_interval_seconds INTEGER NOT NULL DEFAULT 300,
                 chat_notify_cooldown_minutes INTEGER NOT NULL DEFAULT 10,
                 notify_on_close INTEGER NOT NULL DEFAULT 0,
                 repeat_while_open INTEGER NOT NULL DEFAULT 0,
+                always_notify_every_check INTEGER NOT NULL DEFAULT 1,
+                working_hours_only INTEGER NOT NULL DEFAULT 1,
                 last_chat_checked_at TEXT,
                 last_chat_available INTEGER,
                 last_chat_ewt_minutes INTEGER,
@@ -116,11 +118,47 @@ class Database:
             """
         )
         await self._conn.commit()
+        await self._apply_migrations()
         # Register existing secrets for log redaction on startup
         for user in await self.list_users():
             register_secret_for_redaction(user.password)
             register_secret_for_redaction(user.refresh_token)
             register_secret_for_redaction(user.access_token)
+
+    async def _apply_migrations(self) -> None:
+        cur = await self.conn.execute("PRAGMA table_info(users)")
+        existing_cols = {str(row["name"]) for row in await cur.fetchall()}
+        if "always_notify_every_check" not in existing_cols:
+            await self.conn.execute(
+                "ALTER TABLE users ADD COLUMN always_notify_every_check INTEGER NOT NULL DEFAULT 1"
+            )
+        if "working_hours_only" not in existing_cols:
+            await self.conn.execute(
+                "ALTER TABLE users ADD COLUMN working_hours_only INTEGER NOT NULL DEFAULT 1"
+            )
+        await self.conn.commit()
+
+        if await self.get_meta("migration_v2_applied") != "1":
+            await self.conn.execute(
+                """
+                UPDATE users
+                SET auth_status = 'pending', last_auth_error = NULL
+                WHERE auth_status = 'mfa_required' AND refresh_token_enc IS NULL
+                """
+            )
+            await self.conn.execute(
+                "UPDATE users SET chat_poll_interval_seconds = 300 WHERE chat_poll_interval_seconds = 60"
+            )
+            await self.conn.execute(
+                "UPDATE users SET always_notify_every_check = 1, working_hours_only = 1"
+            )
+            await self.conn.execute(
+                """
+                INSERT INTO app_meta (key, value) VALUES ('migration_v2_applied', '1')
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                """
+            )
+            await self.conn.commit()
 
     async def close(self) -> None:
         if self._conn is not None:
@@ -217,6 +255,8 @@ class Database:
             chat_notify_cooldown_minutes=int(row["chat_notify_cooldown_minutes"]),
             notify_on_close=bool(row["notify_on_close"]),
             repeat_while_open=bool(row["repeat_while_open"]),
+            always_notify_every_check=bool(row["always_notify_every_check"]),
+            working_hours_only=bool(row["working_hours_only"]),
             last_chat_checked_at=row["last_chat_checked_at"],
             last_chat_available=last_avail,
             last_chat_ewt_minutes=int(row["last_chat_ewt_minutes"]) if row["last_chat_ewt_minutes"] is not None else None,
@@ -249,10 +289,12 @@ class Database:
         user_agent: str | None = None,
         chat_internist_enabled: bool = True,
         chat_channel_keyword: str = "internist",
-        chat_poll_interval_seconds: int = 60,
+        chat_poll_interval_seconds: int = 300,
         chat_notify_cooldown_minutes: int = 10,
         notify_on_close: bool = False,
         repeat_while_open: bool = False,
+        always_notify_every_check: bool = True,
+        working_hours_only: bool = True,
     ) -> MedicoverUser:
         clean_username = username.strip()
         clean_label = (label or clean_username).strip() or clean_username
@@ -271,8 +313,9 @@ class Database:
                     chat_internist_enabled, chat_channel_keyword,
                     chat_poll_interval_seconds, chat_notify_cooldown_minutes,
                     notify_on_close, repeat_while_open,
+                    always_notify_every_check, working_hours_only,
                     created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     clean_username,
@@ -286,6 +329,8 @@ class Database:
                     max(1, int(chat_notify_cooldown_minutes)),
                     int(notify_on_close),
                     int(repeat_while_open),
+                    int(always_notify_every_check),
+                    int(working_hours_only),
                     now,
                     now,
                 ),
@@ -386,6 +431,8 @@ class Database:
         chat_notify_cooldown_minutes: int | None = None,
         notify_on_close: bool | None = None,
         repeat_while_open: bool | None = None,
+        always_notify_every_check: bool | None = None,
+        working_hours_only: bool | None = None,
     ) -> MedicoverUser | None:
         updates: list[str] = []
         params: list[Any] = []
@@ -410,6 +457,12 @@ class Database:
         if repeat_while_open is not None:
             updates.append("repeat_while_open = ?")
             params.append(int(repeat_while_open))
+        if always_notify_every_check is not None:
+            updates.append("always_notify_every_check = ?")
+            params.append(int(always_notify_every_check))
+        if working_hours_only is not None:
+            updates.append("working_hours_only = ?")
+            params.append(int(working_hours_only))
 
         if not updates:
             return await self.get_user(user_id)
@@ -483,6 +536,13 @@ class Database:
             )
         await self.conn.commit()
         return await self.get_user(user_id)
+
+    async def update_user_chat_checked_at(self, user_id: int, checked_at: str) -> None:
+        await self.conn.execute(
+            "UPDATE users SET last_chat_checked_at = ?, updated_at = ? WHERE id = ?",
+            (checked_at, _utc_now_iso(), user_id),
+        )
+        await self.conn.commit()
 
     # --- Appointment watches ---
 

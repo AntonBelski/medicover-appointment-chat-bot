@@ -93,7 +93,7 @@ class Settings:
     default_users_json: str = "[]"
     database_path: Path = Path("data/medicover_bot.db")
     encrypted_state_path: Path = Path("data/state.enc")
-    default_chat_poll_interval_seconds: int = 60
+    default_chat_poll_interval_seconds: int = 300
     default_appointment_poll_interval_seconds: int = 180
     mfa_timeout_seconds: int = 300
     mfa_cooldown_seconds: int = 3600
@@ -114,7 +114,7 @@ class Settings:
         db_path = Path(os.getenv("DATABASE_PATH", "data/medicover_bot.db").strip() or "data/medicover_bot.db")
         enc_path = Path(os.getenv("ENCRYPTED_STATE_PATH", "data/state.enc").strip() or "data/state.enc")
 
-        chat_interval = _parse_optional_int(os.getenv("DEFAULT_CHAT_POLL_INTERVAL_SECONDS")) or 60
+        chat_interval = _parse_optional_int(os.getenv("DEFAULT_CHAT_POLL_INTERVAL_SECONDS")) or 300
         appt_interval = _parse_optional_int(os.getenv("DEFAULT_APPOINTMENT_POLL_INTERVAL_SECONDS")) or 180
         mfa_timeout = _parse_optional_int(os.getenv("MFA_TIMEOUT_SECONDS")) or 300
         mfa_cooldown = _parse_optional_int(os.getenv("MFA_COOLDOWN_SECONDS")) or 3600

@@ -34,11 +34,15 @@ from medicover_bot.keyboards import (
 )
 from medicover_bot.medicover.auth import pick_user_agent
 from medicover_bot.models import MedicoverUser
-from medicover_bot.services.monitor import ChatCheckResult, MonitorService
+from medicover_bot.services.monitor import (
+    ChatCheckResult,
+    MonitorService,
+    is_medicover_working_hours,
+)
 
 logger = logging.getLogger(__name__)
 
-POLL_INTERVAL_STEPS = [30, 60, 120, 300]
+POLL_INTERVAL_STEPS = [60, 180, 300, 600]
 COOLDOWN_STEPS = [5, 10, 30]
 
 
@@ -176,12 +180,23 @@ def _format_dashboard_text(users: list[MedicoverUser], watch_count: int) -> str:
     return "\n".join(lines)
 
 
+def _format_working_hours_status() -> str:
+    in_hours, local_dt = is_medicover_working_hours()
+    clock = local_dt.strftime("%Y-%m-%d %H:%M")
+    if in_hours:
+        return f"🟢 active ({clock} Warsaw)"
+    return f"🌙 outside working hours ({clock} Warsaw — Mon–Fri 07:00–24:00, Sat–Sun 08:00–24:00)"
+
+
 def _format_user_panel_text(user: MedicoverUser, watch_count: int) -> str:
     last_checked = user.last_chat_checked_at[:19].replace("T", " ") + " UTC" if user.last_chat_checked_at else "never"
     lines = [
         f"👤 <b>{escape(user.display_name)}</b>",
         f"• Auth status: <b>{escape(user.auth_status)}</b>",
         f"• Internist chat seek: <b>{'ON (seeking)' if user.chat_internist_enabled else 'OFF (paused)'}</b>",
+        f"• Notify every check: <b>{'YES' if user.always_notify_every_check else 'changes only'}</b> | "
+        f"Working hours only: <b>{'YES' if user.working_hours_only else '24/7'}</b>",
+        f"• Medicover hours: {escape(_format_working_hours_status())}",
         f"• Last chat state: <b>{escape(_format_user_chat_badge(user))}</b>",
         f"• Last checked: <code>{escape(last_checked)}</code>",
         f"• Keyword: <code>{escape(user.chat_channel_keyword)}</code> | Poll: <b>{user.chat_poll_interval_seconds}s</b>",
@@ -523,8 +538,46 @@ def build_dispatcher(db: Database, monitor: MonitorService, settings: Settings) 
             idx = POLL_INTERVAL_STEPS.index(user.chat_poll_interval_seconds)
             next_val = POLL_INTERVAL_STEPS[(idx + 1) % len(POLL_INTERVAL_STEPS)]
         except ValueError:
-            next_val = 60
+            next_val = 300
         user = await db.update_user_chat_settings(uid, chat_poll_interval_seconds=next_val)
+        await monitor.sync_state_now()
+        assert user is not None
+        await _safe_edit_or_send(
+            callback,
+            f"⚙️ <b>Settings for {escape(user.display_name)}</b>",
+            reply_markup=user_settings_keyboard(user),
+        )
+
+    @router.callback_query(F.data.startswith("uset_always:"))
+    async def cb_uset_always(callback: CallbackQuery) -> None:
+        uid = int(callback.data.split(":", 1)[1])
+        user = await db.get_user(uid)
+        if user is None:
+            await callback.answer("User not found", show_alert=True)
+            return
+        user = await db.update_user_chat_settings(
+            uid,
+            always_notify_every_check=not user.always_notify_every_check,
+        )
+        await monitor.sync_state_now()
+        assert user is not None
+        await _safe_edit_or_send(
+            callback,
+            f"⚙️ <b>Settings for {escape(user.display_name)}</b>",
+            reply_markup=user_settings_keyboard(user),
+        )
+
+    @router.callback_query(F.data.startswith("uset_wh:"))
+    async def cb_uset_wh(callback: CallbackQuery) -> None:
+        uid = int(callback.data.split(":", 1)[1])
+        user = await db.get_user(uid)
+        if user is None:
+            await callback.answer("User not found", show_alert=True)
+            return
+        user = await db.update_user_chat_settings(
+            uid,
+            working_hours_only=not user.working_hours_only,
+        )
         await monitor.sync_state_now()
         assert user is not None
         await _safe_edit_or_send(
@@ -932,7 +985,7 @@ def build_dispatcher(db: Database, monitor: MonitorService, settings: Settings) 
         await callback.answer("Loading Medicover regions…")
         try:
             client = monitor.get_client(user)
-            filters = await client.get_initial_filters(allow_interactive_login=True)
+            filters = await client.get_initial_filters(allow_login=True, allow_interactive_mfa=True)
             regions = _normalize_filter_items(filters.get("regions"))
         except Exception as exc:
             await _safe_edit_or_send(
@@ -982,7 +1035,7 @@ def build_dispatcher(db: Database, monitor: MonitorService, settings: Settings) 
         await callback.answer("Loading specialties…")
         try:
             client = monitor.get_client(user)
-            filters = await client.get_filters(region_id=region_id, allow_interactive_login=True)
+            filters = await client.get_filters(region_id=region_id, allow_login=True, allow_interactive_mfa=True)
             specialties = _normalize_filter_items(filters.get("specialties"))
         except Exception as exc:
             await state.clear()
@@ -1045,7 +1098,8 @@ def build_dispatcher(db: Database, monitor: MonitorService, settings: Settings) 
             filters = await client.get_filters(
                 region_id=int(data["region_id"]),
                 specialty_id=spec_id,
-                allow_interactive_login=True,
+                allow_login=True,
+                allow_interactive_mfa=True,
             )
             clinics = _normalize_filter_items(filters.get("clinics"))
         except Exception as exc:
@@ -1207,6 +1261,7 @@ def build_dispatcher(db: Database, monitor: MonitorService, settings: Settings) 
             "📊 <b>Monitor Status</b>",
             f"• Session uptime: <b>{elapsed_min:.1f} min</b>"
             + (f" / {monitor.stats.window_minutes} min window" if monitor.stats.window_minutes else ""),
+            f"• Medicover hours: {escape(_format_working_hours_status())}",
             f"• Checks: chat {monitor.stats.chat_checks_ok}/{monitor.stats.total_chat_checks} ok, "
             f"watches {monitor.stats.watch_checks_ok}/{monitor.stats.total_watch_checks} ok",
             f"• Alerts sent this session: chat={monitor.stats.chat_open_alerts}, slots={monitor.stats.slot_alerts}",

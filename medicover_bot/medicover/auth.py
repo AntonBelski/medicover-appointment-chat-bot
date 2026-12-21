@@ -176,25 +176,37 @@ class MedicoverAuthenticator:
             if payload.get("refresh_token"):
                 self.user.refresh_token = payload["refresh_token"]
             expires_in = int(payload.get("expires_in") or 1800)
-            self.user.token_expires_at = time.time() + max(60, expires_in - 60)
+            self.user.token_expires_at = time.time() + max(30, expires_in - 20)
             self.user.auth_status = "authenticated"
             self.user.last_auth_error = None
             register_secret_for_redaction(self.user.access_token)
             register_secret_for_redaction(self.user.refresh_token)
             await self._persist()
-            logger.info("Refreshed access token silently for %s", self.user.display_name)
+            logger.info(
+                "Refreshed access token silently for %s (expires_in=%ss)",
+                self.user.display_name,
+                expires_in,
+            )
             return True
 
+        if resp.status_code in (400, 401):
+            logger.warning(
+                "Refresh token rejected for %s (HTTP %s); falling back to trusted-device login.",
+                self.user.display_name,
+                resp.status_code,
+            )
+            self.user.refresh_token = None
+            self.user.access_token = None
+            self.user.token_expires_at = None
+            self.user.auth_status = "pending"
+            await self._persist()
+            return False
+
         logger.warning(
-            "Refresh token rejected for %s (HTTP %s); interactive login required.",
+            "Transient error refreshing token for %s (HTTP %s); keeping refresh_token.",
             self.user.display_name,
             resp.status_code,
         )
-        self.user.refresh_token = None
-        self.user.access_token = None
-        self.user.token_expires_at = None
-        self.user.auth_status = "mfa_required"
-        await self._persist()
         return False
 
     async def _handle_mfa_verification(self, mfa_redirect_url: str) -> str:
@@ -287,7 +299,7 @@ class MedicoverAuthenticator:
             f"MFA code rejected by Medicover (HTTP {resp.status_code}). Code may be wrong or expired."
         )
 
-    async def login(self) -> None:
+    async def login(self, *, allow_interactive_mfa: bool = True) -> None:
         """Execute full OIDC PKCE login against login-online24.medicover.pl."""
         if self.user.mfa_cooldown_until and self.user.mfa_cooldown_until > time.time():
             remaining = max(1, int((self.user.mfa_cooldown_until - time.time()) / 60))
@@ -392,6 +404,10 @@ class MedicoverAuthenticator:
             raise MfaGateError(self.user.last_auth_error)
 
         if "mfa" in next_url.lower():
+            if not allow_interactive_mfa:
+                raise MfaDeferredError(
+                    "MFA challenge required; interactive 2FA deferred."
+                )
             next_url = await self._handle_mfa_verification(next_url)
 
         # 5. Follow authorize callback to obtain authorization code
@@ -436,11 +452,15 @@ class MedicoverAuthenticator:
         if token_json.get("refresh_token"):
             self.user.refresh_token = token_json["refresh_token"]
         expires_in = int(token_json.get("expires_in") or 1800)
-        self.user.token_expires_at = time.time() + max(60, expires_in - 60)
+        self.user.token_expires_at = time.time() + max(30, expires_in - 20)
         self.user.auth_status = "authenticated"
         self.user.last_auth_error = None
         self.user.mfa_cooldown_until = None
         register_secret_for_redaction(self.user.access_token)
         register_secret_for_redaction(self.user.refresh_token)
         await self._persist()
-        logger.info("Authenticated Medicover account %s successfully.", self.user.display_name)
+        logger.info(
+            "Authenticated Medicover account %s successfully (expires_in=%ss).",
+            self.user.display_name,
+            expires_in,
+        )

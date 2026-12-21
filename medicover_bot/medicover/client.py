@@ -108,10 +108,15 @@ class MedicoverClient:
         return bool(
             self.user.access_token
             and self.user.token_expires_at
-            and self.user.token_expires_at > (time.time() + 30)
+            and self.user.token_expires_at > (time.time() + 10)
         )
 
-    async def ensure_authenticated(self, allow_interactive_login: bool = True) -> None:
+    async def ensure_authenticated(
+        self,
+        *,
+        allow_login: bool = True,
+        allow_interactive_mfa: bool = True,
+    ) -> None:
         if self._has_valid_token():
             return
         async with self._auth_lock:
@@ -120,33 +125,43 @@ class MedicoverClient:
             if self.user.refresh_token:
                 if await self.authenticator.refresh_access_token():
                     return
-            if not allow_interactive_login:
+            if not allow_login:
                 raise MfaDeferredError(
-                    f"No valid session token for {self.user.display_name}; interactive MFA deferred."
+                    f"No valid session token for {self.user.display_name}; login deferred."
                 )
-            await self.authenticator.login()
+            await self.authenticator.login(allow_interactive_mfa=allow_interactive_mfa)
 
-    async def _reauthenticate(self, failed_token: str | None, allow_interactive_login: bool) -> None:
+    async def _reauthenticate(
+        self,
+        failed_token: str | None,
+        *,
+        allow_login: bool,
+        allow_interactive_mfa: bool,
+    ) -> None:
         async with self._auth_lock:
             if self.user.access_token and self.user.access_token != failed_token and self._has_valid_token():
                 return
             if self.user.refresh_token:
                 if await self.authenticator.refresh_access_token():
                     return
-            if not allow_interactive_login:
+            if not allow_login:
                 raise MfaDeferredError(
-                    f"Session expired for {self.user.display_name}; interactive MFA deferred."
+                    f"Session expired for {self.user.display_name}; login deferred."
                 )
-            await self.authenticator.login()
+            await self.authenticator.login(allow_interactive_mfa=allow_interactive_mfa)
 
     async def _api_get(
         self,
         url: str,
         params: dict[str, Any] | list[tuple[str, Any]] | None = None,
         *,
-        allow_interactive_login: bool = True,
+        allow_login: bool = True,
+        allow_interactive_mfa: bool = True,
     ) -> tuple[int, Any]:
-        await self.ensure_authenticated(allow_interactive_login=allow_interactive_login)
+        await self.ensure_authenticated(
+            allow_login=allow_login,
+            allow_interactive_mfa=allow_interactive_mfa,
+        )
         used_token = self.user.access_token
 
         resp = await asyncio.to_thread(
@@ -158,7 +173,11 @@ class MedicoverClient:
         )
         if resp.status_code == 401:
             logger.info("Medicover API returned 401 for %s; refreshing auth...", self.user.display_name)
-            await self._reauthenticate(used_token, allow_interactive_login=allow_interactive_login)
+            await self._reauthenticate(
+                used_token,
+                allow_login=allow_login,
+                allow_interactive_mfa=allow_interactive_mfa,
+            )
             resp = await asyncio.to_thread(
                 self.authenticator.session.get,
                 url,
@@ -185,16 +204,19 @@ class MedicoverClient:
     async def get_telemedicine_chats(
         self,
         *,
-        allow_interactive_login: bool = True,
+        allow_login: bool = True,
+        allow_interactive_mfa: bool = True,
         include_async_tiles: bool = True,
     ) -> list[ChatChannel]:
         _, chats_payload = await self._api_get(
             CHATS_URL,
-            allow_interactive_login=allow_interactive_login,
+            allow_login=allow_login,
+            allow_interactive_mfa=allow_interactive_mfa,
         )
         _, ewt_data = await self._api_get(
             CHATS_EWT_URL,
-            allow_interactive_login=allow_interactive_login,
+            allow_login=allow_login,
+            allow_interactive_mfa=allow_interactive_mfa,
         )
         ewt_payload: dict[str, Any] = ewt_data if isinstance(ewt_data, dict) else {}
 
@@ -231,15 +253,26 @@ class MedicoverClient:
             )
 
         if include_async_tiles:
-            channels.extend(await self._fetch_async_chat_tiles(allow_interactive_login=allow_interactive_login))
+            channels.extend(
+                await self._fetch_async_chat_tiles(
+                    allow_login=allow_login,
+                    allow_interactive_mfa=allow_interactive_mfa,
+                )
+            )
 
         return channels
 
-    async def _fetch_async_chat_tiles(self, *, allow_interactive_login: bool = True) -> list[ChatChannel]:
+    async def _fetch_async_chat_tiles(
+        self,
+        *,
+        allow_login: bool = True,
+        allow_interactive_mfa: bool = True,
+    ) -> list[ChatChannel]:
         try:
             _, tiles_payload = await self._api_get(
                 ASYNC_CHAT_TILES_URL,
-                allow_interactive_login=allow_interactive_login,
+                allow_login=allow_login,
+                allow_interactive_mfa=allow_interactive_mfa,
             )
         except Exception as exc:
             logger.debug("Optional async-chat tiles check skipped (%s)", exc)
@@ -261,7 +294,8 @@ class MedicoverClient:
                 _, limits_payload = await self._api_get(
                     ASYNC_CHAT_LIMITS_URL,
                     params=[("specialtyId", sp) for sp in specialty_ids],
-                    allow_interactive_login=allow_interactive_login,
+                    allow_login=allow_login,
+                    allow_interactive_mfa=allow_interactive_mfa,
                 )
                 for sp in (limits_payload or {}).get("availableSpecialties") or []:
                     available_specialties.add(str(sp))
@@ -291,8 +325,17 @@ class MedicoverClient:
 
     # --- Appointments & Filters ---
 
-    async def get_initial_filters(self, *, allow_interactive_login: bool = True) -> dict[str, Any]:
-        _, data = await self._api_get(INITIAL_FILTERS_URL, allow_interactive_login=allow_interactive_login)
+    async def get_initial_filters(
+        self,
+        *,
+        allow_login: bool = True,
+        allow_interactive_mfa: bool = True,
+    ) -> dict[str, Any]:
+        _, data = await self._api_get(
+            INITIAL_FILTERS_URL,
+            allow_login=allow_login,
+            allow_interactive_mfa=allow_interactive_mfa,
+        )
         return data if isinstance(data, dict) else {}
 
     async def get_filters(
@@ -302,7 +345,8 @@ class MedicoverClient:
         specialty_id: int | None = None,
         clinic_id: int | None = None,
         slot_search_type: int = 0,
-        allow_interactive_login: bool = True,
+        allow_login: bool = True,
+        allow_interactive_mfa: bool = True,
     ) -> dict[str, Any]:
         params: dict[str, Any] = {"SlotSearchType": slot_search_type}
         if region_id is not None:
@@ -314,7 +358,8 @@ class MedicoverClient:
         _, data = await self._api_get(
             FILTERS_URL,
             params=params,
-            allow_interactive_login=allow_interactive_login,
+            allow_login=allow_login,
+            allow_interactive_mfa=allow_interactive_mfa,
         )
         return data if isinstance(data, dict) else {}
 
@@ -322,7 +367,8 @@ class MedicoverClient:
         self,
         watch: AppointmentWatch,
         *,
-        allow_interactive_login: bool = True,
+        allow_login: bool = True,
+        allow_interactive_mfa: bool = True,
     ) -> list[AppointmentSlot]:
         today = dt.date.today()
         start_str = watch.date_from or today.isoformat()
@@ -346,7 +392,8 @@ class MedicoverClient:
             _, payload = await self._api_get(
                 SLOTS_V2_URL,
                 params=params,
-                allow_interactive_login=allow_interactive_login,
+                allow_login=allow_login,
+                allow_interactive_mfa=allow_interactive_mfa,
             )
             raw_items = (payload or {}).get("items") or []
         except MedicoverAPIError as exc:
@@ -356,7 +403,8 @@ class MedicoverClient:
             _, payload = await self._api_get(
                 SLOTS_V1_URL,
                 params=v1_params,
-                allow_interactive_login=allow_interactive_login,
+                allow_login=allow_login,
+                allow_interactive_mfa=allow_interactive_mfa,
             )
             raw_items = (payload or {}).get("slots") or (payload or {}).get("items") or []
 

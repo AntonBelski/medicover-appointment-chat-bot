@@ -11,9 +11,11 @@ import pytest
 from medicover_bot.medicover.auth import (
     InvalidCredentialsError,
     MedicoverAuthenticator,
+    MfaDeferredError,
     MfaGateError,
     MfaLimitExceededError,
 )
+from medicover_bot.medicover.client import MedicoverClient
 from medicover_bot.models import MedicoverUser
 
 
@@ -232,3 +234,83 @@ async def test_auth_error_cases() -> None:
     assert user3.auth_status == "mfa_cooldown"
     assert user3.mfa_cooldown_until is not None
     assert user3.mfa_cooldown_until > time.time()
+
+
+@pytest.mark.asyncio
+async def test_refresh_400_falls_back_to_trusted_device_login_and_503_keeps_token() -> None:
+    # 1. HTTP 503 preserves refresh_token
+    user_503 = _make_user()
+    user_503.refresh_token = "KEEP_ME"
+
+    def handler_503(_m: str, url: str, _k: dict[str, Any]) -> FakeResponse:
+        if "/connect/token" in url:
+            return FakeResponse(503, text="Service Unavailable")
+        raise AssertionError(url)
+
+    auth_503 = MedicoverAuthenticator(user_503, session_factory=lambda _d: FakeSession(handler_503))
+    assert await auth_503.refresh_access_token() is False
+    assert user_503.refresh_token == "KEEP_ME"
+
+    # 2. HTTP 400 clears refresh_token, sets auth_status='pending', and trusted-device login succeeds without MFA
+    user_400 = _make_user()
+    user_400.refresh_token = "EXPIRED_RT"
+    user_400.token_expires_at = time.time() - 10
+    mfa_called = False
+
+    async def fail_if_mfa(_u: MedicoverUser, _c: str) -> str:
+        nonlocal mfa_called
+        mfa_called = True
+        return "000000"
+
+    def handler_400(method: str, url: str, kwargs: dict[str, Any]) -> FakeResponse:
+        if "/connect/token" in url and kwargs["data"]["grant_type"] == "refresh_token":
+            return FakeResponse(400, json_data={"error": "invalid_grant"})
+        if "env-config.js" in url:
+            return FakeResponse(200, text='VITE_VERSION: "3.46.0.0"')
+        if "/connect/authorize" in url and "/callback" not in url:
+            return FakeResponse(302, headers={"Location": "https://login-online24.medicover.pl/Account/Login?ReturnUrl=cb"})
+        if "/Account/Login" in url and method == "GET":
+            return FakeResponse(200, text='<input name="__RequestVerificationToken" value="csrf"/>')
+        if "/Account/Login" in url and method == "POST":
+            return FakeResponse(302, headers={"Location": "/connect/authorize/callback?x=1"})
+        if "/connect/authorize/callback" in url:
+            return FakeResponse(302, headers={"Location": "https://online24.medicover.pl/signin-oidc?code=TRUSTED_CODE"})
+        if "/connect/token" in url and kwargs["data"]["grant_type"] == "authorization_code":
+            return FakeResponse(200, json_data={"access_token": "NEW_AT", "refresh_token": "NEW_RT", "expires_in": 300})
+        raise AssertionError(f"{method} {url}")
+
+    auth_400 = MedicoverAuthenticator(
+        user_400,
+        mfa_code_provider=fail_if_mfa,
+        session_factory=lambda _d: FakeSession(handler_400),
+    )
+    client = MedicoverClient(user_400, auth_400)
+    await client.ensure_authenticated(allow_login=True, allow_interactive_mfa=False)
+    assert mfa_called is False
+    assert user_400.auth_status == "authenticated"
+    assert user_400.access_token == "NEW_AT"
+    assert user_400.refresh_token == "NEW_RT"
+
+    # 3. If login hits /Account/Mfa with allow_interactive_mfa=False, defer BEFORE fetching /Account/Mfa
+    user_mfa = _make_user()
+    mfa_page_fetched = False
+
+    def handler_mfa_deferred(method: str, url: str, _k: dict[str, Any]) -> FakeResponse:
+        nonlocal mfa_page_fetched
+        if "env-config.js" in url:
+            return FakeResponse(200, text='VITE_VERSION: "3.46.0.0"')
+        if "/connect/authorize" in url and "/callback" not in url:
+            return FakeResponse(302, headers={"Location": "https://login-online24.medicover.pl/Account/Login?ReturnUrl=cb"})
+        if "/Account/Login" in url and method == "GET":
+            return FakeResponse(200, text='<input name="__RequestVerificationToken" value="csrf"/>')
+        if "/Account/Login" in url and method == "POST":
+            return FakeResponse(302, headers={"Location": "/Account/Mfa"})
+        if "/Account/Mfa" in url:
+            mfa_page_fetched = True
+            return FakeResponse(200, text="should not be fetched")
+        raise AssertionError(url)
+
+    auth_mfa = MedicoverAuthenticator(user_mfa, session_factory=lambda _d: FakeSession(handler_mfa_deferred))
+    with pytest.raises(MfaDeferredError):
+        await auth_mfa.login(allow_interactive_mfa=False)
+    assert mfa_page_fetched is False

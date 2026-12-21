@@ -44,6 +44,8 @@ async def seed_default_users(db: Database, settings: Settings) -> int:
             chat_notify_cooldown_minutes=entry["chat_notify_cooldown_minutes"],
             notify_on_close=entry["notify_on_close"],
             repeat_while_open=entry["repeat_while_open"],
+            always_notify_every_check=entry["always_notify_every_check"],
+            working_hours_only=entry["working_hours_only"],
         )
         added += 1
         logger.info("Seeded default Medicover user %s (%s)", entry["label"], entry["username"])
@@ -129,6 +131,7 @@ async def run_once(*, sync_git_db: bool = False) -> None:
             if handled:
                 logger.info("Processed %d queued Telegram update(s) in --once mode.", handled)
 
+        await monitor.verify_trusted_auth_all()
         await monitor.run_due_checks()
         await git_sync.push_state()
         _write_github_step_summary(monitor)
@@ -198,7 +201,7 @@ async def run_daemon(
                 await monitor.run_due_checks()
             except Exception:
                 logger.exception("Unhandled error in monitor tick loop")
-            for _ in range(15):
+            for _ in range(10):
                 if stop_requested:
                     break
                 if deadline_mono is not None and (deadline_mono - loop.time()) < 20:
