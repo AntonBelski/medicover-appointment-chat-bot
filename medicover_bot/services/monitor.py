@@ -52,14 +52,18 @@ def _utc_now() -> datetime:
 
 def is_medicover_working_hours(now_utc: datetime | None = None) -> tuple[bool, datetime]:
     """
-    Return (in_working_hours, local_warsaw_dt) for Medicover Chat with a Doctor:
-    Mon-Fri: 07:00-24:00 Europe/Warsaw
-    Sat-Sun: 08:00-24:00 Europe/Warsaw
+    Return (in_working_hours, local_warsaw_dt) for Medicover Chat with a Doctor
+    with a 15-minute buffer before opening and after closing (Europe/Warsaw):
+    Mon-Fri: 06:45-00:15
+    Sat-Sun: 07:45-00:15
     """
     utc = now_utc or _utc_now()
     local = utc.astimezone(WARSAW_TZ)
-    start_hour = 7 if local.weekday() < 5 else 8
-    return (local.hour >= start_hour, local)
+    minutes_of_day = local.hour * 60 + local.minute
+    if minutes_of_day <= 15:
+        return (True, local)
+    start_minutes = (6 * 60 + 45) if local.weekday() < 5 else (7 * 60 + 45)
+    return (minutes_of_day >= start_minutes, local)
 
 
 def _parse_iso(ts: str | None) -> datetime | None:

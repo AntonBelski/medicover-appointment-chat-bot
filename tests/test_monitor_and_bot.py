@@ -326,15 +326,19 @@ async def test_seed_default_users_is_idempotent(tmp_path: Path) -> None:
 def test_is_medicover_working_hours_warsaw() -> None:
     # CET in December is UTC+1
     # Monday 2026-12-21
-    assert is_medicover_working_hours(datetime(2026, 12, 21, 5, 59, tzinfo=timezone.utc))[0] is False  # 06:59 CET
-    assert is_medicover_working_hours(datetime(2026, 12, 21, 6, 0, tzinfo=timezone.utc))[0] is True    # 07:00 CET
+    assert is_medicover_working_hours(datetime(2026, 12, 21, 5, 44, tzinfo=timezone.utc))[0] is False  # 06:44 CET
+    assert is_medicover_working_hours(datetime(2026, 12, 21, 5, 45, tzinfo=timezone.utc))[0] is True   # 06:45 CET
+    # Tuesday 2026-12-22 post-midnight grace (after Monday 24:00)
+    assert is_medicover_working_hours(datetime(2026, 12, 21, 23, 15, tzinfo=timezone.utc))[0] is True  # 00:15 CET
+    assert is_medicover_working_hours(datetime(2026, 12, 21, 23, 16, tzinfo=timezone.utc))[0] is False # 00:16 CET
     # Friday 2026-12-25
     assert is_medicover_working_hours(datetime(2026, 12, 25, 22, 59, tzinfo=timezone.utc))[0] is True  # 23:59 CET
     # Saturday 2026-12-26
-    assert is_medicover_working_hours(datetime(2026, 12, 26, 6, 59, tzinfo=timezone.utc))[0] is False  # 07:59 CET
-    assert is_medicover_working_hours(datetime(2026, 12, 26, 7, 0, tzinfo=timezone.utc))[0] is True    # 08:00 CET
-    # Sunday 2026-12-27
-    assert is_medicover_working_hours(datetime(2026, 12, 26, 23, 5, tzinfo=timezone.utc))[0] is False  # 00:05 CET
+    assert is_medicover_working_hours(datetime(2026, 12, 26, 6, 44, tzinfo=timezone.utc))[0] is False  # 07:44 CET
+    assert is_medicover_working_hours(datetime(2026, 12, 26, 6, 45, tzinfo=timezone.utc))[0] is True   # 07:45 CET
+    # Sunday 2026-12-27 post-midnight grace
+    assert is_medicover_working_hours(datetime(2026, 12, 26, 23, 15, tzinfo=timezone.utc))[0] is True  # 00:15 CET
+    assert is_medicover_working_hours(datetime(2026, 12, 26, 23, 16, tzinfo=timezone.utc))[0] is False # 00:16 CET
 
 
 @pytest.mark.asyncio

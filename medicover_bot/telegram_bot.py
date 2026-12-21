@@ -187,7 +187,7 @@ def _format_working_hours_status() -> str:
     clock = local_dt.strftime("%Y-%m-%d %H:%M")
     if in_hours:
         return f"🟢 active ({clock} Warsaw)"
-    return f"🌙 outside working hours ({clock} Warsaw — Mon–Fri 07:00–24:00, Sat–Sun 08:00–24:00)"
+    return f"🌙 outside working hours ({clock} Warsaw — Mon–Fri 06:45–00:15, Sat–Sun 07:45–00:15)"
 
 
 def _format_poll_schedule(user: MedicoverUser) -> str:
