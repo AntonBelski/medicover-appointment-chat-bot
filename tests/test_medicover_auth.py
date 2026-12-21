@@ -14,6 +14,7 @@ from medicover_bot.medicover.auth import (
     MfaDeferredError,
     MfaGateError,
     MfaLimitExceededError,
+    build_browser_profile_headers,
 )
 from medicover_bot.medicover.client import MedicoverClient
 from medicover_bot.models import MedicoverUser
@@ -153,6 +154,7 @@ async def test_oidc_pkce_login_with_mfa_and_refresh() -> None:
         mfa_code_provider=mfa_provider,
         token_persist_callback=persist,
         session_factory=lambda _dev: FakeSession(handler),
+        human_delay=False,
     )
     await auth.login()
 
@@ -184,7 +186,7 @@ async def test_auth_error_cases() -> None:
             return FakeResponse(200, text="INVALID_CREDENTIALS")
         raise AssertionError(url)
 
-    auth1 = MedicoverAuthenticator(user1, session_factory=lambda _d: FakeSession(bad_creds_handler))
+    auth1 = MedicoverAuthenticator(user1, session_factory=lambda _d: FakeSession(bad_creds_handler), human_delay=False)
     with pytest.raises(InvalidCredentialsError):
         await auth1.login()
     assert user1.auth_status == "invalid_credentials"
@@ -203,7 +205,7 @@ async def test_auth_error_cases() -> None:
             return FakeResponse(302, headers={"Location": "/Account/MfaGate"})
         raise AssertionError(url)
 
-    auth2 = MedicoverAuthenticator(user2, session_factory=lambda _d: FakeSession(mfa_gate_handler))
+    auth2 = MedicoverAuthenticator(user2, session_factory=lambda _d: FakeSession(mfa_gate_handler), human_delay=False)
     with pytest.raises(MfaGateError):
         await auth2.login()
     assert user2.auth_status == "mfa_gate"
@@ -228,6 +230,7 @@ async def test_auth_error_cases() -> None:
         user3,
         mfa_cooldown_seconds=3600,
         session_factory=lambda _d: FakeSession(mfa_limit_handler),
+        human_delay=False,
     )
     with pytest.raises(MfaLimitExceededError):
         await auth3.login()
@@ -247,7 +250,7 @@ async def test_refresh_400_falls_back_to_trusted_device_login_and_503_keeps_toke
             return FakeResponse(503, text="Service Unavailable")
         raise AssertionError(url)
 
-    auth_503 = MedicoverAuthenticator(user_503, session_factory=lambda _d: FakeSession(handler_503))
+    auth_503 = MedicoverAuthenticator(user_503, session_factory=lambda _d: FakeSession(handler_503), human_delay=False)
     assert await auth_503.refresh_access_token() is False
     assert user_503.refresh_token == "KEEP_ME"
 
@@ -283,6 +286,7 @@ async def test_refresh_400_falls_back_to_trusted_device_login_and_503_keeps_toke
         user_400,
         mfa_code_provider=fail_if_mfa,
         session_factory=lambda _d: FakeSession(handler_400),
+        human_delay=False,
     )
     client = MedicoverClient(user_400, auth_400)
     await client.ensure_authenticated(allow_login=True, allow_interactive_mfa=False)
@@ -310,7 +314,22 @@ async def test_refresh_400_falls_back_to_trusted_device_login_and_503_keeps_toke
             return FakeResponse(200, text="should not be fetched")
         raise AssertionError(url)
 
-    auth_mfa = MedicoverAuthenticator(user_mfa, session_factory=lambda _d: FakeSession(handler_mfa_deferred))
+    auth_mfa = MedicoverAuthenticator(user_mfa, session_factory=lambda _d: FakeSession(handler_mfa_deferred), human_delay=False)
     with pytest.raises(MfaDeferredError):
         await auth_mfa.login(allow_interactive_mfa=False)
     assert mfa_page_fetched is False
+
+
+def test_build_browser_profile_headers_coherence() -> None:
+    chrome_ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
+    chrome_hdrs = build_browser_profile_headers(chrome_ua, mode="api", referer="https://online24.medicover.pl/telemedicine")
+    assert '"Google Chrome";v="134"' in chrome_hdrs["Sec-Ch-Ua"]
+    assert chrome_hdrs["Sec-Ch-Ua-Platform"] == '"Windows"'
+    assert chrome_hdrs["Referer"] == "https://online24.medicover.pl/telemedicine"
+    assert chrome_hdrs["Sec-Fetch-Mode"] == "cors"
+
+    ff_ua = "Mozilla/5.0 (X11; Linux x86_64; rv:135.0) Gecko/20100101 Firefox/135.0"
+    ff_hdrs = build_browser_profile_headers(ff_ua, mode="navigation")
+    assert "Sec-Ch-Ua" not in ff_hdrs
+    assert "Sec-Ch-Ua-Platform" not in ff_hdrs
+    assert ff_hdrs["Sec-Fetch-Dest"] == "document"

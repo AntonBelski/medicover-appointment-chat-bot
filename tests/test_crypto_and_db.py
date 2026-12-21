@@ -219,12 +219,20 @@ async def test_db_v1_to_v2_migration(tmp_path: Path) -> None:
         assert u.auth_status == "pending"
         assert u.last_auth_error is None
         assert u.chat_poll_interval_seconds == 300
+        assert u.chat_poll_jitter_seconds == 180
+        assert u.next_chat_check_at is None
         assert u.always_notify_every_check is True
         assert u.working_hours_only is True
         assert await db.get_meta("migration_v2_applied") == "1"
+        assert await db.get_meta("migration_v3_applied") == "1"
 
         # Subsequent manual toggles must survive re-init
-        await db.update_user_chat_settings(u.id, chat_poll_interval_seconds=60, always_notify_every_check=False)
+        await db.update_user_chat_settings(
+            u.id,
+            chat_poll_interval_seconds=60,
+            chat_poll_jitter_seconds=60,
+            always_notify_every_check=False,
+        )
     finally:
         await db.close()
 
@@ -234,6 +242,7 @@ async def test_db_v1_to_v2_migration(tmp_path: Path) -> None:
         u2 = await db2.get_user_by_username("1000001")
         assert u2 is not None
         assert u2.chat_poll_interval_seconds == 60
+        assert u2.chat_poll_jitter_seconds == 60
         assert u2.always_notify_every_check is False
     finally:
         await db2.close()

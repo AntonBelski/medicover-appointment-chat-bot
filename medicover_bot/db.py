@@ -59,12 +59,14 @@ class Database:
                 chat_internist_enabled INTEGER NOT NULL DEFAULT 1,
                 chat_channel_keyword TEXT NOT NULL DEFAULT 'internist',
                 chat_poll_interval_seconds INTEGER NOT NULL DEFAULT 300,
+                chat_poll_jitter_seconds INTEGER NOT NULL DEFAULT 180,
                 chat_notify_cooldown_minutes INTEGER NOT NULL DEFAULT 10,
                 notify_on_close INTEGER NOT NULL DEFAULT 0,
                 repeat_while_open INTEGER NOT NULL DEFAULT 0,
                 always_notify_every_check INTEGER NOT NULL DEFAULT 1,
                 working_hours_only INTEGER NOT NULL DEFAULT 1,
                 last_chat_checked_at TEXT,
+                next_chat_check_at TEXT,
                 last_chat_available INTEGER,
                 last_chat_ewt_minutes INTEGER,
                 last_chat_title TEXT,
@@ -136,6 +138,14 @@ class Database:
             await self.conn.execute(
                 "ALTER TABLE users ADD COLUMN working_hours_only INTEGER NOT NULL DEFAULT 1"
             )
+        if "chat_poll_jitter_seconds" not in existing_cols:
+            await self.conn.execute(
+                "ALTER TABLE users ADD COLUMN chat_poll_jitter_seconds INTEGER NOT NULL DEFAULT 180"
+            )
+        if "next_chat_check_at" not in existing_cols:
+            await self.conn.execute(
+                "ALTER TABLE users ADD COLUMN next_chat_check_at TEXT"
+            )
         await self.conn.commit()
 
         if await self.get_meta("migration_v2_applied") != "1":
@@ -155,6 +165,16 @@ class Database:
             await self.conn.execute(
                 """
                 INSERT INTO app_meta (key, value) VALUES ('migration_v2_applied', '1')
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                """
+            )
+            await self.conn.commit()
+
+        if await self.get_meta("migration_v3_applied") != "1":
+            await self.conn.execute("UPDATE users SET chat_poll_jitter_seconds = 180")
+            await self.conn.execute(
+                """
+                INSERT INTO app_meta (key, value) VALUES ('migration_v3_applied', '1')
                 ON CONFLICT(key) DO UPDATE SET value = excluded.value
                 """
             )
@@ -252,12 +272,14 @@ class Database:
             chat_internist_enabled=bool(row["chat_internist_enabled"]),
             chat_channel_keyword=str(row["chat_channel_keyword"]),
             chat_poll_interval_seconds=int(row["chat_poll_interval_seconds"]),
+            chat_poll_jitter_seconds=int(row["chat_poll_jitter_seconds"]),
             chat_notify_cooldown_minutes=int(row["chat_notify_cooldown_minutes"]),
             notify_on_close=bool(row["notify_on_close"]),
             repeat_while_open=bool(row["repeat_while_open"]),
             always_notify_every_check=bool(row["always_notify_every_check"]),
             working_hours_only=bool(row["working_hours_only"]),
             last_chat_checked_at=row["last_chat_checked_at"],
+            next_chat_check_at=row["next_chat_check_at"],
             last_chat_available=last_avail,
             last_chat_ewt_minutes=int(row["last_chat_ewt_minutes"]) if row["last_chat_ewt_minutes"] is not None else None,
             last_chat_title=row["last_chat_title"],
@@ -290,6 +312,7 @@ class Database:
         chat_internist_enabled: bool = True,
         chat_channel_keyword: str = "internist",
         chat_poll_interval_seconds: int = 300,
+        chat_poll_jitter_seconds: int = 180,
         chat_notify_cooldown_minutes: int = 10,
         notify_on_close: bool = False,
         repeat_while_open: bool = False,
@@ -311,11 +334,12 @@ class Database:
                 INSERT INTO users (
                     username, password_enc, label, device_id, user_agent,
                     chat_internist_enabled, chat_channel_keyword,
-                    chat_poll_interval_seconds, chat_notify_cooldown_minutes,
+                    chat_poll_interval_seconds, chat_poll_jitter_seconds,
+                    chat_notify_cooldown_minutes,
                     notify_on_close, repeat_while_open,
                     always_notify_every_check, working_hours_only,
                     created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     clean_username,
@@ -326,6 +350,7 @@ class Database:
                     int(chat_internist_enabled),
                     chat_channel_keyword.strip() or "internist",
                     max(15, int(chat_poll_interval_seconds)),
+                    max(0, int(chat_poll_jitter_seconds)),
                     max(1, int(chat_notify_cooldown_minutes)),
                     int(notify_on_close),
                     int(repeat_while_open),
@@ -428,6 +453,7 @@ class Database:
         chat_internist_enabled: bool | None = None,
         chat_channel_keyword: str | None = None,
         chat_poll_interval_seconds: int | None = None,
+        chat_poll_jitter_seconds: int | None = None,
         chat_notify_cooldown_minutes: int | None = None,
         notify_on_close: bool | None = None,
         repeat_while_open: bool | None = None,
@@ -448,6 +474,9 @@ class Database:
         if chat_poll_interval_seconds is not None:
             updates.append("chat_poll_interval_seconds = ?")
             params.append(max(15, int(chat_poll_interval_seconds)))
+        if chat_poll_jitter_seconds is not None:
+            updates.append("chat_poll_jitter_seconds = ?")
+            params.append(max(0, int(chat_poll_jitter_seconds)))
         if chat_notify_cooldown_minutes is not None:
             updates.append("chat_notify_cooldown_minutes = ?")
             params.append(max(1, int(chat_notify_cooldown_minutes)))
@@ -487,12 +516,14 @@ class Database:
         title: str | None,
         channels_json: str,
         notified_at: str | None = None,
+        next_check_at: str | None = None,
     ) -> MedicoverUser | None:
         if notified_at is not None:
             await self.conn.execute(
                 """
                 UPDATE users
                 SET last_chat_checked_at = ?,
+                    next_chat_check_at = ?,
                     last_chat_available = ?,
                     last_chat_ewt_minutes = ?,
                     last_chat_title = ?,
@@ -503,6 +534,7 @@ class Database:
                 """,
                 (
                     checked_at,
+                    next_check_at,
                     int(available),
                     ewt_minutes,
                     title,
@@ -517,6 +549,7 @@ class Database:
                 """
                 UPDATE users
                 SET last_chat_checked_at = ?,
+                    next_chat_check_at = ?,
                     last_chat_available = ?,
                     last_chat_ewt_minutes = ?,
                     last_chat_title = ?,
@@ -526,6 +559,7 @@ class Database:
                 """,
                 (
                     checked_at,
+                    next_check_at,
                     int(available),
                     ewt_minutes,
                     title,
@@ -537,10 +571,20 @@ class Database:
         await self.conn.commit()
         return await self.get_user(user_id)
 
-    async def update_user_chat_checked_at(self, user_id: int, checked_at: str) -> None:
+    async def update_user_chat_checked_at(
+        self,
+        user_id: int,
+        checked_at: str,
+        *,
+        next_check_at: str | None = None,
+    ) -> None:
         await self.conn.execute(
-            "UPDATE users SET last_chat_checked_at = ?, updated_at = ? WHERE id = ?",
-            (checked_at, _utc_now_iso(), user_id),
+            """
+            UPDATE users
+            SET last_chat_checked_at = ?, next_chat_check_at = ?, updated_at = ?
+            WHERE id = ?
+            """,
+            (checked_at, next_check_at, _utc_now_iso(), user_id),
         )
         await self.conn.commit()
 

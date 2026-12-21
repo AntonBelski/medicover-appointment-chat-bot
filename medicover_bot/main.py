@@ -4,6 +4,7 @@ import argparse
 import asyncio
 import logging
 import os
+import random
 import sys
 from typing import Optional
 
@@ -41,6 +42,7 @@ async def seed_default_users(db: Database, settings: Settings) -> int:
             chat_internist_enabled=entry["chat_internist_enabled"],
             chat_channel_keyword=entry["chat_channel_keyword"],
             chat_poll_interval_seconds=entry["chat_poll_interval_seconds"],
+            chat_poll_jitter_seconds=entry["chat_poll_jitter_seconds"],
             chat_notify_cooldown_minutes=entry["chat_notify_cooldown_minutes"],
             notify_on_close=entry["notify_on_close"],
             repeat_while_open=entry["repeat_while_open"],
@@ -193,7 +195,7 @@ async def run_daemon(
     stop_requested = False
 
     async def _monitor_loop() -> None:
-        await asyncio.sleep(2.0)
+        await asyncio.sleep(random.uniform(4.0, 25.0))
         while not stop_requested:
             if deadline_mono is not None and (deadline_mono - loop.time()) < 45:
                 break
@@ -201,12 +203,16 @@ async def run_daemon(
                 await monitor.run_due_checks()
             except Exception:
                 logger.exception("Unhandled error in monitor tick loop")
-            for _ in range(10):
+            sleep_sec = random.uniform(8.0, 14.0)
+            slept = 0.0
+            while slept < sleep_sec:
                 if stop_requested:
                     break
                 if deadline_mono is not None and (deadline_mono - loop.time()) < 20:
                     break
-                await asyncio.sleep(1.0)
+                step = min(1.0, sleep_sec - slept)
+                await asyncio.sleep(step)
+                slept += step
 
     async def _stop_after_window() -> None:
         nonlocal stop_requested

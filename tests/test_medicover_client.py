@@ -104,7 +104,7 @@ async def test_telemedicine_chats_merge_and_match() -> None:
             return FakeResp(404, {})
         raise AssertionError(url)
 
-    auth = MedicoverAuthenticator(user, session_factory=lambda _d: FakeSession(handler))
+    auth = MedicoverAuthenticator(user, session_factory=lambda _d: FakeSession(handler), human_delay=False)
     client = MedicoverClient(user, auth)
 
     channels = await client.get_telemedicine_chats()
@@ -135,12 +135,44 @@ async def test_ewt_failure_is_not_swallowed() -> None:
             return FakeResp(503, text="Service Unavailable")
         raise AssertionError(url)
 
-    auth = MedicoverAuthenticator(user, session_factory=lambda _d: FakeSession(handler))
+    auth = MedicoverAuthenticator(user, session_factory=lambda _d: FakeSession(handler), human_delay=False)
     client = MedicoverClient(user, auth)
 
     with pytest.raises(MedicoverAPIError) as exc_info:
         await client.get_telemedicine_chats()
     assert exc_info.value.status_code == 503
+
+
+@pytest.mark.asyncio
+async def test_chats_catalog_is_cached_on_routine_polls() -> None:
+    user = _authed_user()
+    counts = {"chats": 0, "ewt": 0}
+
+    def handler(_m: str, url: str, kwargs: dict[str, Any]) -> FakeResp:
+        assert kwargs["headers"]["Referer"] == "https://online24.medicover.pl/telemedicine"
+        if url.endswith("/telemedicine/api/chats"):
+            counts["chats"] += 1
+            return FakeResp(
+                200,
+                {"telemedicineChannels": [{"integrationId": "int-1", "title": "Chat with an internist", "isAvailable": False}]},
+            )
+        if url.endswith("/telemedicine/api/chats/ewt"):
+            counts["ewt"] += 1
+            return FakeResp(
+                200,
+                {"estimatedWaitingTimes": [{"integrationId": "int-1", "isAvailable": (counts["ewt"] == 2), "ewtInMinutes": 5}]},
+            )
+        raise AssertionError(url)
+
+    auth = MedicoverAuthenticator(user, session_factory=lambda _d: FakeSession(handler), human_delay=False)
+    client = MedicoverClient(user, auth)
+
+    res1 = await client.get_telemedicine_chats(include_async_tiles=False, force_refresh_channels=False)
+    res2 = await client.get_telemedicine_chats(include_async_tiles=False, force_refresh_channels=False)
+    assert counts["chats"] == 1
+    assert counts["ewt"] == 2
+    assert res1[0].is_available is False
+    assert res2[0].is_available is True
 
 
 @pytest.mark.asyncio
@@ -183,7 +215,7 @@ async def test_appointments_search_and_401_single_refresh() -> None:
             )
         raise AssertionError(f"{method} {url}")
 
-    auth = MedicoverAuthenticator(user, session_factory=lambda _d: FakeSession(handler))
+    auth = MedicoverAuthenticator(user, session_factory=lambda _d: FakeSession(handler), human_delay=False)
     client = MedicoverClient(user, auth)
     watch = AppointmentWatch(
         id=1,

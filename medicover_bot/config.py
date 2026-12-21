@@ -94,6 +94,7 @@ class Settings:
     database_path: Path = Path("data/medicover_bot.db")
     encrypted_state_path: Path = Path("data/state.enc")
     default_chat_poll_interval_seconds: int = 300
+    default_chat_poll_jitter_seconds: int = 180
     default_appointment_poll_interval_seconds: int = 180
     mfa_timeout_seconds: int = 300
     mfa_cooldown_seconds: int = 3600
@@ -115,6 +116,8 @@ class Settings:
         enc_path = Path(os.getenv("ENCRYPTED_STATE_PATH", "data/state.enc").strip() or "data/state.enc")
 
         chat_interval = _parse_optional_int(os.getenv("DEFAULT_CHAT_POLL_INTERVAL_SECONDS")) or 300
+        chat_jitter_raw = _parse_optional_int(os.getenv("DEFAULT_CHAT_POLL_JITTER_SECONDS"))
+        chat_jitter = 180 if chat_jitter_raw is None else max(0, chat_jitter_raw)
         appt_interval = _parse_optional_int(os.getenv("DEFAULT_APPOINTMENT_POLL_INTERVAL_SECONDS")) or 180
         mfa_timeout = _parse_optional_int(os.getenv("MFA_TIMEOUT_SECONDS")) or 300
         mfa_cooldown = _parse_optional_int(os.getenv("MFA_COOLDOWN_SECONDS")) or 3600
@@ -131,6 +134,7 @@ class Settings:
             database_path=db_path,
             encrypted_state_path=enc_path,
             default_chat_poll_interval_seconds=max(15, chat_interval),
+            default_chat_poll_jitter_seconds=chat_jitter,
             default_appointment_poll_interval_seconds=max(30, appt_interval),
             mfa_timeout_seconds=max(30, mfa_timeout),
             mfa_cooldown_seconds=max(60, mfa_cooldown),

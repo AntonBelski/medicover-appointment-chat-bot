@@ -23,12 +23,14 @@ class MedicoverUser:
     chat_internist_enabled: bool = True
     chat_channel_keyword: str = "internist"
     chat_poll_interval_seconds: int = 300
+    chat_poll_jitter_seconds: int = 180
     chat_notify_cooldown_minutes: int = 10
     notify_on_close: bool = False
     repeat_while_open: bool = False
     always_notify_every_check: bool = True
     working_hours_only: bool = True
     last_chat_checked_at: str | None = None
+    next_chat_check_at: str | None = None
     last_chat_available: bool | None = None
     last_chat_ewt_minutes: int | None = None
     last_chat_title: str | None = None
@@ -141,6 +143,7 @@ def parse_default_users_json(raw_json: str) -> list[dict[str, Any]]:
                 "chat_internist_enabled": bool(item.get("chat_internist_enabled", True)),
                 "chat_channel_keyword": str(item.get("chat_channel_keyword") or "internist").strip() or "internist",
                 "chat_poll_interval_seconds": max(15, int(item.get("chat_poll_interval_seconds", 300))),
+                "chat_poll_jitter_seconds": max(0, int(item.get("chat_poll_jitter_seconds", 180))),
                 "chat_notify_cooldown_minutes": max(1, int(item.get("chat_notify_cooldown_minutes", 10))),
                 "notify_on_close": bool(item.get("notify_on_close", False)),
                 "repeat_while_open": bool(item.get("repeat_while_open", False)),

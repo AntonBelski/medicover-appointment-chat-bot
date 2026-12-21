@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import datetime as dt
 import logging
+import random
 import time
 from typing import Any
 
@@ -12,6 +13,7 @@ from medicover_bot.medicover.auth import (
     MEDICOVER_MAIN_URL,
     MedicoverAuthenticator,
     MfaDeferredError,
+    build_browser_profile_headers,
 )
 from medicover_bot.models import AppointmentSlot, AppointmentWatch, ChatChannel, MedicoverUser
 
@@ -26,6 +28,8 @@ INITIAL_FILTERS_URL = f"{GATEWAY_URL}/appointments/api/v2/search-appointments/fi
 FILTERS_URL = f"{GATEWAY_URL}/appointments/api/v2/search-appointments/filters"
 SLOTS_V2_URL = f"{GATEWAY_URL}/appointments/api/v2/search-appointments/slots"
 SLOTS_V1_URL = f"{GATEWAY_URL}/appointment-slots/api/v1/slots"
+TELEMEDICINE_REFERER = f"{MEDICOVER_MAIN_URL}/telemedicine"
+APPOINTMENTS_REFERER = f"{MEDICOVER_MAIN_URL}/appointments/search/results"
 
 INTERNIST_SYNONYMS = (
     "internist",
@@ -91,15 +95,16 @@ class MedicoverClient:
         self.user = user
         self.authenticator = authenticator
         self._auth_lock = asyncio.Lock()
+        self._chats_cache: list[dict[str, Any]] | None = None
+        self._chats_cache_expires_at: float = 0.0
 
-    def _api_headers(self) -> dict[str, str]:
-        headers = {
-            "Accept": "application/json",
-            "Accept-Language": "en",
-            "Origin": MEDICOVER_MAIN_URL,
-            "Referer": f"{MEDICOVER_MAIN_URL}/",
-            "User-Agent": self.user.user_agent,
-        }
+    def _api_headers(self, *, referer: str | None = None) -> dict[str, str]:
+        headers = build_browser_profile_headers(
+            self.user.user_agent,
+            mode="api",
+            referer=referer or TELEMEDICINE_REFERER,
+            sec_fetch_site="same-site",
+        )
         if self.user.access_token:
             headers["Authorization"] = f"Bearer {self.user.access_token}"
         return headers
@@ -157,6 +162,7 @@ class MedicoverClient:
         *,
         allow_login: bool = True,
         allow_interactive_mfa: bool = True,
+        referer: str | None = None,
     ) -> tuple[int, Any]:
         await self.ensure_authenticated(
             allow_login=allow_login,
@@ -168,7 +174,7 @@ class MedicoverClient:
             self.authenticator.session.get,
             url,
             params=params,
-            headers=self._api_headers(),
+            headers=self._api_headers(referer=referer),
             timeout=self.authenticator.request_timeout,
         )
         if resp.status_code == 401:
@@ -182,7 +188,7 @@ class MedicoverClient:
                 self.authenticator.session.get,
                 url,
                 params=params,
-                headers=self._api_headers(),
+                headers=self._api_headers(referer=referer),
                 timeout=self.authenticator.request_timeout,
             )
 
@@ -206,17 +212,37 @@ class MedicoverClient:
         *,
         allow_login: bool = True,
         allow_interactive_mfa: bool = True,
-        include_async_tiles: bool = True,
+        include_async_tiles: bool = False,
+        force_refresh_channels: bool = False,
     ) -> list[ChatChannel]:
-        _, chats_payload = await self._api_get(
-            CHATS_URL,
-            allow_login=allow_login,
-            allow_interactive_mfa=allow_interactive_mfa,
-        )
+        fetched_catalog = False
+        if (
+            force_refresh_channels
+            or self._chats_cache is None
+            or time.time() >= self._chats_cache_expires_at
+        ):
+            _, chats_payload = await self._api_get(
+                CHATS_URL,
+                allow_login=allow_login,
+                allow_interactive_mfa=allow_interactive_mfa,
+                referer=TELEMEDICINE_REFERER,
+            )
+            self._chats_cache = [
+                item
+                for item in ((chats_payload or {}).get("telemedicineChannels") or [])
+                if isinstance(item, dict)
+            ]
+            self._chats_cache_expires_at = time.time() + random.uniform(25 * 60, 45 * 60)
+            fetched_catalog = True
+
+        if fetched_catalog and self.authenticator.human_delay:
+            await asyncio.sleep(random.uniform(0.3, 1.0))
+
         _, ewt_data = await self._api_get(
             CHATS_EWT_URL,
             allow_login=allow_login,
             allow_interactive_mfa=allow_interactive_mfa,
+            referer=TELEMEDICINE_REFERER,
         )
         ewt_payload: dict[str, Any] = ewt_data if isinstance(ewt_data, dict) else {}
 
@@ -226,7 +252,7 @@ class MedicoverClient:
                 ewt_by_id[str(item["integrationId"])] = item
 
         channels: list[ChatChannel] = []
-        raw_channels = (chats_payload or {}).get("telemedicineChannels") or []
+        raw_channels = self._chats_cache or []
         for raw in raw_channels:
             if not isinstance(raw, dict):
                 continue
@@ -335,6 +361,7 @@ class MedicoverClient:
             INITIAL_FILTERS_URL,
             allow_login=allow_login,
             allow_interactive_mfa=allow_interactive_mfa,
+            referer=APPOINTMENTS_REFERER,
         )
         return data if isinstance(data, dict) else {}
 
@@ -360,6 +387,7 @@ class MedicoverClient:
             params=params,
             allow_login=allow_login,
             allow_interactive_mfa=allow_interactive_mfa,
+            referer=APPOINTMENTS_REFERER,
         )
         return data if isinstance(data, dict) else {}
 
@@ -394,6 +422,7 @@ class MedicoverClient:
                 params=params,
                 allow_login=allow_login,
                 allow_interactive_mfa=allow_interactive_mfa,
+                referer=APPOINTMENTS_REFERER,
             )
             raw_items = (payload or {}).get("items") or []
         except MedicoverAPIError as exc:
@@ -405,6 +434,7 @@ class MedicoverClient:
                 params=v1_params,
                 allow_login=allow_login,
                 allow_interactive_mfa=allow_interactive_mfa,
+                referer=APPOINTMENTS_REFERER,
             )
             raw_items = (payload or {}).get("slots") or (payload or {}).get("items") or []
 

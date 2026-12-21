@@ -35,6 +35,7 @@ from medicover_bot.keyboards import (
 from medicover_bot.medicover.auth import pick_user_agent
 from medicover_bot.models import MedicoverUser
 from medicover_bot.services.monitor import (
+    WARSAW_TZ,
     ChatCheckResult,
     MonitorService,
     is_medicover_working_hours,
@@ -43,6 +44,7 @@ from medicover_bot.services.monitor import (
 logger = logging.getLogger(__name__)
 
 POLL_INTERVAL_STEPS = [60, 180, 300, 600]
+JITTER_STEPS = [0, 60, 180, 300]
 COOLDOWN_STEPS = [5, 10, 30]
 
 
@@ -188,6 +190,34 @@ def _format_working_hours_status() -> str:
     return f"🌙 outside working hours ({clock} Warsaw — Mon–Fri 07:00–24:00, Sat–Sun 08:00–24:00)"
 
 
+def _format_poll_schedule(user: MedicoverUser) -> str:
+    base_m = (
+        f"{user.chat_poll_interval_seconds // 60}m"
+        if user.chat_poll_interval_seconds % 60 == 0
+        else f"{user.chat_poll_interval_seconds}s"
+    )
+    if user.chat_poll_jitter_seconds <= 0:
+        return base_m
+    j_m = (
+        f"{user.chat_poll_jitter_seconds // 60}m"
+        if user.chat_poll_jitter_seconds % 60 == 0
+        else f"{user.chat_poll_jitter_seconds}s"
+    )
+    return f"{base_m} + 0–{j_m} random"
+
+
+def _format_next_check(user: MedicoverUser) -> str:
+    if not user.next_chat_check_at:
+        return "pending"
+    try:
+        dt_val = datetime.fromisoformat(user.next_chat_check_at)
+        if dt_val.tzinfo is None:
+            dt_val = dt_val.replace(tzinfo=timezone.utc)
+        return dt_val.astimezone(WARSAW_TZ).strftime("%H:%M:%S Warsaw")
+    except ValueError:
+        return user.next_chat_check_at
+
+
 def _format_user_panel_text(user: MedicoverUser, watch_count: int) -> str:
     last_checked = user.last_chat_checked_at[:19].replace("T", " ") + " UTC" if user.last_chat_checked_at else "never"
     lines = [
@@ -199,7 +229,8 @@ def _format_user_panel_text(user: MedicoverUser, watch_count: int) -> str:
         f"• Medicover hours: {escape(_format_working_hours_status())}",
         f"• Last chat state: <b>{escape(_format_user_chat_badge(user))}</b>",
         f"• Last checked: <code>{escape(last_checked)}</code>",
-        f"• Keyword: <code>{escape(user.chat_channel_keyword)}</code> | Poll: <b>{user.chat_poll_interval_seconds}s</b>",
+        f"• Next check: <code>{escape(_format_next_check(user))}</code>",
+        f"• Keyword: <code>{escape(user.chat_channel_keyword)}</code> | Poll: <b>{escape(_format_poll_schedule(user))}</b>",
         f"• Appointment watches: <b>{watch_count}</b>",
     ]
     if user.last_auth_error:
@@ -540,6 +571,27 @@ def build_dispatcher(db: Database, monitor: MonitorService, settings: Settings) 
         except ValueError:
             next_val = 300
         user = await db.update_user_chat_settings(uid, chat_poll_interval_seconds=next_val)
+        await monitor.sync_state_now()
+        assert user is not None
+        await _safe_edit_or_send(
+            callback,
+            f"⚙️ <b>Settings for {escape(user.display_name)}</b>",
+            reply_markup=user_settings_keyboard(user),
+        )
+
+    @router.callback_query(F.data.startswith("uset_jitter:"))
+    async def cb_uset_jitter(callback: CallbackQuery) -> None:
+        uid = int(callback.data.split(":", 1)[1])
+        user = await db.get_user(uid)
+        if user is None:
+            await callback.answer("User not found", show_alert=True)
+            return
+        try:
+            idx = JITTER_STEPS.index(user.chat_poll_jitter_seconds)
+            next_val = JITTER_STEPS[(idx + 1) % len(JITTER_STEPS)]
+        except ValueError:
+            next_val = 180
+        user = await db.update_user_chat_settings(uid, chat_poll_jitter_seconds=next_val)
         await monitor.sync_state_now()
         assert user is not None
         await _safe_edit_or_send(
@@ -1270,6 +1322,7 @@ def build_dispatcher(db: Database, monitor: MonitorService, settings: Settings) 
         for u in users:
             lines.append(f"👤 <b>{escape(u.display_name)}</b> ({escape(u.auth_status)})")
             lines.append(f"   {escape(_format_user_chat_badge(u))}")
+            lines.append(f"   Poll: {escape(_format_poll_schedule(u))} | Next: {escape(_format_next_check(u))}")
             if u.last_channels_json:
                 try:
                     raw_chs = json.loads(u.last_channels_json)

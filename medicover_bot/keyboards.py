@@ -84,9 +84,20 @@ def user_settings_keyboard(user: MedicoverUser) -> InlineKeyboardMarkup:
         if interval_sec % 60 == 0
         else f"{interval_sec}s"
     )
+    jitter_sec = user.chat_poll_jitter_seconds
+    if jitter_sec == 0:
+        jitter_label = "+0s (fixed)"
+    elif jitter_sec % 60 == 0:
+        jitter_label = f"+0–{jitter_sec // 60}m"
+    else:
+        jitter_label = f"+0–{jitter_sec}s"
     builder.button(
         text=f"⏱ Poll Interval: {interval_label}",
         callback_data=f"uset_poll:{user.id}",
+    )
+    builder.button(
+        text=f"🎲 Random Jitter: {jitter_label}",
+        callback_data=f"uset_jitter:{user.id}",
     )
     builder.button(
         text=f"{always_icon} Notify on every check",

@@ -13,8 +13,14 @@ from medicover_bot.config import Settings
 from medicover_bot.crypto import StateCipher
 from medicover_bot.db import Database
 from medicover_bot.main import seed_default_users
+from medicover_bot.medicover.client import RateLimitError
 from medicover_bot.models import ChatChannel, MedicoverUser
-from medicover_bot.services.monitor import MonitorService, is_medicover_working_hours
+from medicover_bot.services.monitor import (
+    MonitorService,
+    _is_chat_check_due,
+    compute_next_check_at,
+    is_medicover_working_hours,
+)
 from medicover_bot.telegram_bot import build_dispatcher
 
 
@@ -409,5 +415,40 @@ async def test_always_notify_every_check_and_working_hours(tmp_path: Path) -> No
             refreshed = await db.get_user(user.id)
             assert refreshed is not None
             assert refreshed.last_chat_checked_at == "2026-12-21T08:00:00+00:00"
+            assert refreshed.next_chat_check_at is not None
+
+            # RateLimitError applies extended backoff
+            async def fake_429(**_kw):
+                raise RateLimitError(retry_after=90)
+
+            fake_client.get_telemedicine_chats = AsyncMock(side_effect=fake_429)
+            res_429 = await monitor.check_user_internist_chat(user.id)
+            assert res_429.ok is False
+            refreshed_429 = await db.get_user(user.id)
+            assert refreshed_429 is not None and refreshed_429.next_chat_check_at is not None
+            delta = (
+                datetime.fromisoformat(refreshed_429.next_chat_check_at)
+                - datetime(2026, 12, 21, 8, 0, tzinfo=timezone.utc)
+            ).total_seconds()
+            assert delta >= 420  # >= min(300, 90) + 120s extra backoff
     finally:
         await db.close()
+
+
+def test_random_jitter_schedule_range_and_due_check() -> None:
+    now = datetime(2026, 12, 21, 8, 0, tzinfo=timezone.utc)
+    delays = [compute_next_check_at(now, 300, 180)[1] for _ in range(50)]
+    assert all(300 <= d <= 480 for d in delays)
+    assert len(set(delays)) > 5
+
+    user = MedicoverUser(
+        id=1,
+        username="1000001",
+        password="pw",
+        label="TestUser1",
+        device_id="dev",
+        user_agent="UA",
+        next_chat_check_at="2026-12-21T08:06:30+00:00",
+    )
+    assert _is_chat_check_due(user, datetime(2026, 12, 21, 8, 5, 0, tzinfo=timezone.utc)) is False
+    assert _is_chat_check_due(user, datetime(2026, 12, 21, 8, 6, 30, tzinfo=timezone.utc)) is True

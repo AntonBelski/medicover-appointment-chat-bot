@@ -76,6 +76,65 @@ def detect_browser_name(user_agent: str) -> str:
     return "Chrome"
 
 
+def _detect_platform(user_agent: str) -> str:
+    if "Windows" in user_agent:
+        return "Windows"
+    if "Mac OS X" in user_agent or "Macintosh" in user_agent:
+        return "macOS"
+    return "Linux"
+
+
+def build_browser_profile_headers(
+    user_agent: str,
+    *,
+    mode: str = "navigation",
+    referer: str | None = None,
+    sec_fetch_site: str = "same-site",
+) -> dict[str, str]:
+    """
+    Build internally coherent desktop browser headers matched to `user_agent`.
+    Chromium Client Hints (Sec-Ch-Ua*) are emitted only for Chrome/Edge UAs.
+    """
+    browser = detect_browser_name(user_agent)
+    platform = _detect_platform(user_agent)
+    headers: dict[str, str] = {
+        "User-Agent": user_agent,
+        "Accept-Language": "en-US,en;q=0.9,pl;q=0.8",
+    }
+    if browser in ("Chrome", "Edge"):
+        major = "133"
+        match = re.search(r"(?:Edg|Chrome)/(\d+)", user_agent)
+        if match:
+            major = match.group(1)
+        brand = "Microsoft Edge" if browser == "Edge" else "Google Chrome"
+        headers["Sec-Ch-Ua"] = (
+            f'"Not(A:Brand";v="99", "{brand}";v="{major}", "Chromium";v="{major}"'
+        )
+        headers["Sec-Ch-Ua-Mobile"] = "?0"
+        headers["Sec-Ch-Ua-Platform"] = f'"{platform}"'
+
+    if mode == "api":
+        headers["Accept"] = "application/json, text/plain, */*"
+        headers["Origin"] = MEDICOVER_MAIN_URL
+        headers["Referer"] = referer or f"{MEDICOVER_MAIN_URL}/telemedicine"
+        headers["Sec-Fetch-Dest"] = "empty"
+        headers["Sec-Fetch-Mode"] = "cors"
+        headers["Sec-Fetch-Site"] = sec_fetch_site
+    else:
+        headers["Accept"] = (
+            "text/html,application/xhtml+xml,application/xml;q=0.9,"
+            "image/avif,image/webp,*/*;q=0.8"
+        )
+        headers["Sec-Fetch-Dest"] = "document"
+        headers["Sec-Fetch-Mode"] = "navigate"
+        headers["Sec-Fetch-Site"] = sec_fetch_site
+        headers["Sec-Fetch-User"] = "?1"
+        headers["Upgrade-Insecure-Requests"] = "1"
+        if referer:
+            headers["Referer"] = referer
+    return headers
+
+
 def generate_code_challenge(code_verifier: str) -> str:
     digest = hashlib.sha256(code_verifier.encode("utf-8")).digest()
     return base64.urlsafe_b64encode(digest).decode("ascii").rstrip("=")
@@ -110,6 +169,7 @@ class MedicoverAuthenticator:
         mfa_cooldown_seconds: int = 3600,
         session_factory: Callable[[str], requests.Session] | None = None,
         request_timeout: int = 25,
+        human_delay: bool = True,
     ) -> None:
         self.user = user
         self.mfa_code_provider = mfa_code_provider
@@ -117,36 +177,52 @@ class MedicoverAuthenticator:
         self.mfa_cooldown_seconds = mfa_cooldown_seconds
         self._session_factory = session_factory or build_http_session
         self.request_timeout = request_timeout
+        self.human_delay = human_delay
+        self._cached_app_version: str | None = None
+        self._app_version_fetched_at: float = 0.0
         self.session: requests.Session = self._session_factory(self.user.device_id)
         register_secret_for_redaction(self.user.password)
 
-    def _base_headers(self) -> dict[str, str]:
-        return {
-            "User-Agent": self.user.user_agent,
-            "Accept": "application/json,text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-            "Accept-Language": "en,pl;q=0.9",
-        }
+    async def _human_pause(self, min_s: float, max_s: float) -> None:
+        if not self.human_delay:
+            return
+        await asyncio.sleep(random.uniform(min_s, max_s))
+
+    def _base_headers(self, *, mode: str = "navigation", referer: str | None = None, sec_fetch_site: str = "same-site") -> dict[str, str]:
+        return build_browser_profile_headers(
+            self.user.user_agent,
+            mode=mode,
+            referer=referer,
+            sec_fetch_site=sec_fetch_site,
+        )
 
     async def _persist(self) -> None:
         if self.token_persist_callback is not None:
             await self.token_persist_callback(self.user)
 
     async def retrieve_app_version(self) -> str:
+        if (
+            self._cached_app_version
+            and (time.time() - self._app_version_fetched_at) < 6 * 3600
+        ):
+            return self._cached_app_version
         url = f"{MEDICOVER_MAIN_URL}/env-config.js"
         try:
             resp = await asyncio.to_thread(
                 self.session.get,
                 url,
-                headers=self._base_headers(),
+                headers=self._base_headers(mode="api", referer=f"{MEDICOVER_MAIN_URL}/", sec_fetch_site="same-origin"),
                 timeout=self.request_timeout,
             )
             if resp.status_code == 200:
                 match = re.search(r'VITE_VERSION:\s*"([^"]+)"', resp.text)
                 if match:
-                    return match.group(1)
+                    self._cached_app_version = match.group(1)
+                    self._app_version_fetched_at = time.time()
+                    return self._cached_app_version
         except Exception as exc:
             logger.debug("Could not fetch env-config.js (%s); using fallback version %s", exc, DEFAULT_APP_VERSION)
-        return DEFAULT_APP_VERSION
+        return self._cached_app_version or DEFAULT_APP_VERSION
 
     async def refresh_access_token(self) -> bool:
         """Attempt silent OAuth refresh_token exchange. Returns True if refreshed."""
@@ -163,7 +239,7 @@ class MedicoverAuthenticator:
                 self.session.post,
                 f"{MEDICOVER_LOGIN_URL}/connect/token",
                 data=token_data,
-                headers=self._base_headers(),
+                headers=self._base_headers(mode="api", referer=f"{MEDICOVER_MAIN_URL}/", sec_fetch_site="same-site"),
                 timeout=self.request_timeout,
             )
         except requests.RequestException as exc:
@@ -326,7 +402,7 @@ class MedicoverAuthenticator:
         auth_resp = await asyncio.to_thread(
             self.session.get,
             f"{MEDICOVER_LOGIN_URL}/connect/authorize{auth_params}",
-            headers=self._base_headers(),
+            headers=self._base_headers(mode="navigation", referer=f"{MEDICOVER_MAIN_URL}/", sec_fetch_site="same-site"),
             allow_redirects=False,
             timeout=self.request_timeout,
         )
@@ -334,13 +410,14 @@ class MedicoverAuthenticator:
         if auth_resp.status_code != 302 or not location:
             raise MedicoverAuthError(f"Authorize step failed (HTTP {auth_resp.status_code})")
 
+        await self._human_pause(0.5, 1.6)
         login_form_url = f"{urljoin(MEDICOVER_LOGIN_URL, location)}%26ts%3D{int(time.time() * 1000)}"
 
         # 2. Load login page and extract CSRF token
         form_page = await asyncio.to_thread(
             self.session.get,
             login_form_url,
-            headers=self._base_headers(),
+            headers=self._base_headers(mode="navigation", referer=f"{MEDICOVER_MAIN_URL}/", sec_fetch_site="same-origin"),
             allow_redirects=False,
             timeout=self.request_timeout,
         )
@@ -353,6 +430,7 @@ class MedicoverAuthenticator:
         csrf_token = str(csrf_el.get("value") or "")
 
         # 3. Submit credentials
+        await self._human_pause(1.0, 2.6)
         login_data = {
             "Input.ReturnUrl": f"/connect/authorize/callback{auth_params}",
             "Input.LoginType": "FullLogin",
@@ -367,10 +445,9 @@ class MedicoverAuthenticator:
             login_form_url,
             data=login_data,
             headers={
-                **self._base_headers(),
+                **self._base_headers(mode="navigation", referer=login_form_url, sec_fetch_site="same-origin"),
                 "Content-Type": "application/x-www-form-urlencoded",
                 "Origin": MEDICOVER_LOGIN_URL,
-                "Referer": login_form_url,
             },
             allow_redirects=False,
             timeout=self.request_timeout,
@@ -411,10 +488,11 @@ class MedicoverAuthenticator:
             next_url = await self._handle_mfa_verification(next_url)
 
         # 5. Follow authorize callback to obtain authorization code
+        await self._human_pause(0.4, 1.1)
         callback_resp = await asyncio.to_thread(
             self.session.get,
             urljoin(MEDICOVER_LOGIN_URL, next_url),
-            headers=self._base_headers(),
+            headers=self._base_headers(mode="navigation", referer=login_form_url, sec_fetch_site="same-origin"),
             allow_redirects=False,
             timeout=self.request_timeout,
         )
@@ -431,6 +509,7 @@ class MedicoverAuthenticator:
         auth_code = code_list[0]
 
         # 6. Exchange authorization code + PKCE verifier for bearer + refresh tokens
+        await self._human_pause(0.4, 1.1)
         token_resp = await asyncio.to_thread(
             self.session.post,
             f"{MEDICOVER_LOGIN_URL}/connect/token",
@@ -441,7 +520,7 @@ class MedicoverAuthenticator:
                 "code_verifier": code_verifier,
                 "client_id": "web",
             },
-            headers=self._base_headers(),
+            headers=self._base_headers(mode="api", referer=f"{MEDICOVER_MAIN_URL}/", sec_fetch_site="same-site"),
             timeout=self.request_timeout,
         )
         if token_resp.status_code != 200:

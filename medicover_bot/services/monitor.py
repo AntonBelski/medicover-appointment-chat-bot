@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import random
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -78,6 +79,33 @@ def _is_due(last_checked_iso: str | None, interval_seconds: int, now: datetime) 
     if last_dt is None:
         return True
     return (now - last_dt).total_seconds() >= max(15, interval_seconds - 5)
+
+
+def compute_next_check_at(
+    now: datetime,
+    base_seconds: int,
+    jitter_seconds: int,
+) -> tuple[str, int]:
+    """Compute a randomized next check timestamp: base_seconds + random(0..jitter_seconds)."""
+    extra = random.randint(0, max(0, jitter_seconds))
+    total = max(15, base_seconds) + extra
+    return (now + timedelta(seconds=total)).isoformat(), total
+
+
+def _is_chat_check_due(user: MedicoverUser, now: datetime) -> bool:
+    next_dt = _parse_iso(user.next_chat_check_at)
+    if next_dt is not None:
+        return (next_dt - now).total_seconds() <= 3
+    return _is_due(user.last_chat_checked_at, user.chat_poll_interval_seconds, now)
+
+
+def _format_delay_human(seconds: int) -> str:
+    mins, secs = divmod(max(0, seconds), 60)
+    if secs == 0:
+        return f"{mins}m"
+    if mins == 0:
+        return f"{secs}s"
+    return f"{mins}m {secs}s"
 
 
 def _cooldown_elapsed(last_notified_iso: str | None, cooldown_minutes: int, now: datetime) -> bool:
@@ -171,6 +199,7 @@ class MonitorService:
         self._mfa_lock = asyncio.Lock()
         self._check_lock = asyncio.Lock()
         self._state_dirty = False
+        self._watch_next_check_at: dict[int, datetime] = {}
         self.stats = SessionStats()
 
     async def sync_state_now(self) -> bool:
@@ -417,15 +446,21 @@ class MonitorService:
         matched: list[ChatChannel],
         *,
         warsaw_time_str: str,
+        next_delay_sec: int | None = None,
+        next_check_warsaw_str: str | None = None,
     ) -> None:
         chat_id = await self._resolve_notify_chat_id()
         if chat_id is None or self.bot is None:
             return
-        next_min = max(1, round(user.chat_poll_interval_seconds / 60))
+        if next_delay_sec is not None and next_check_warsaw_str:
+            next_info = f"next check in ~{_format_delay_human(next_delay_sec)} at {next_check_warsaw_str} Warsaw"
+        else:
+            next_min = max(1, round(user.chat_poll_interval_seconds / 60))
+            next_info = f"next check in ~{next_min} min"
         lines = [
             "⚪ <b>Internist Chat: NOT AVAILABLE</b>",
             f"Account: <b>{escape(user.display_name)}</b>",
-            f"🕒 <b>{warsaw_time_str} Warsaw</b> (next check in ~{next_min} min)",
+            f"🕒 <b>{warsaw_time_str} Warsaw</b> ({next_info})",
         ]
         if matched:
             ch = matched[0]
@@ -544,11 +579,24 @@ class MonitorService:
 
         self.stats.total_chat_checks += 1
         client = self.get_client(user)
+        next_check_iso, next_delay_sec = compute_next_check_at(
+            now,
+            user.chat_poll_interval_seconds,
+            user.chat_poll_jitter_seconds,
+        )
+        next_check_dt = _parse_iso(next_check_iso)
+        next_check_warsaw_str = (
+            next_check_dt.astimezone(WARSAW_TZ).strftime("%H:%M")
+            if next_check_dt is not None
+            else None
+        )
 
         try:
             channels = await client.get_telemedicine_chats(
                 allow_login=True,
                 allow_interactive_mfa=allow_interactive_mfa,
+                include_async_tiles=manual,
+                force_refresh_channels=manual,
             )
         except MfaDeferredError as exc:
             self.stats.chat_checks_ok += 1
@@ -561,15 +609,38 @@ class MonitorService:
                 user.auth_status = "error"
             user.last_auth_error = str(exc)
             await self._persist_user_tokens(user)
-            await self.db.update_user_chat_checked_at(user.id, now_iso)
+            await self.db.update_user_chat_checked_at(
+                user.id,
+                now_iso,
+                next_check_at=next_check_iso,
+            )
             self._state_dirty = True
             await self.db.add_check_history(user.id, "chat", False, str(exc))
             if not manual and user.chat_internist_enabled:
                 await self._send_check_error_alert(user, str(exc), warsaw_time_str=warsaw_time_str)
             return ChatCheckResult(user=user, ok=False, error=str(exc))
-        except (RateLimitError, MedicoverAPIError, Exception) as exc:
+        except RateLimitError as exc:
             self.stats.chat_checks_failed += 1
-            await self.db.update_user_chat_checked_at(user.id, now_iso)
+            backoff_sec = max(next_delay_sec, exc.retry_after or 0) + random.randint(120, 360)
+            backoff_iso = (now + timedelta(seconds=backoff_sec)).isoformat()
+            await self.db.update_user_chat_checked_at(
+                user.id,
+                now_iso,
+                next_check_at=backoff_iso,
+            )
+            self._state_dirty = True
+            err_msg = f"{exc} — backing off ~{_format_delay_human(backoff_sec)}"
+            await self.db.add_check_history(user.id, "chat", False, err_msg)
+            if not manual and user.chat_internist_enabled:
+                await self._send_check_error_alert(user, err_msg, warsaw_time_str=warsaw_time_str)
+            return ChatCheckResult(user=user, ok=False, error=err_msg)
+        except (MedicoverAPIError, Exception) as exc:
+            self.stats.chat_checks_failed += 1
+            await self.db.update_user_chat_checked_at(
+                user.id,
+                now_iso,
+                next_check_at=next_check_iso,
+            )
             self._state_dirty = True
             await self.db.add_check_history(user.id, "chat", False, str(exc))
             if not manual and user.chat_internist_enabled:
@@ -614,6 +685,8 @@ class MonitorService:
                         user,
                         matched,
                         warsaw_time_str=warsaw_time_str,
+                        next_delay_sec=next_delay_sec,
+                        next_check_warsaw_str=next_check_warsaw_str,
                     )
                     notified_at_to_save = now_iso
                 elif prev_open is True and user.notify_on_close:
@@ -627,11 +700,11 @@ class MonitorService:
             title=title,
             channels_json=channels_json,
             notified_at=notified_at_to_save,
+            next_check_at=next_check_iso,
         )
         assert updated_user is not None
 
-        if prev_open != is_open or notified_at_to_save is not None:
-            self._state_dirty = True
+        self._state_dirty = True
 
         self.stats.chat_checks_ok += 1
         summary = (
@@ -765,19 +838,25 @@ class MonitorService:
             for user in users:
                 if force_all or (
                     user.chat_internist_enabled
-                    and _is_due(user.last_chat_checked_at, user.chat_poll_interval_seconds, now)
+                    and _is_chat_check_due(user, now)
                 ):
                     res = await self.check_user_internist_chat(user.id, manual=force_all)
                     chat_results.append(res)
 
                 watches = await self.db.list_watches(user_id=user.id)
                 for watch in watches:
-                    if force_all or (
-                        watch.enabled
-                        and _is_due(watch.last_checked_at, watch.poll_interval_seconds, now)
-                    ):
+                    next_watch_dt = self._watch_next_check_at.get(watch.id)
+                    watch_due = (
+                        (next_watch_dt - now).total_seconds() <= 3
+                        if next_watch_dt is not None
+                        else _is_due(watch.last_checked_at, watch.poll_interval_seconds, now)
+                    )
+                    if force_all or (watch.enabled and watch_due):
                         wres = await self.check_watch(watch.id, manual=force_all)
                         watch_results.append(wres)
+                        self._watch_next_check_at[watch.id] = now + timedelta(
+                            seconds=max(30, watch.poll_interval_seconds) + random.randint(0, 45)
+                        )
 
             await self.db.prune_old_records()
             if self._state_dirty:
